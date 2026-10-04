@@ -14,3 +14,4 @@ __pycache__/
 .workbuddy-ai/
 .runtime/
 .workbuddy-ai/engine-spikes/
+.omo/
