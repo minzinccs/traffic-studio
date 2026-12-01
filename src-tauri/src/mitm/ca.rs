@@ -4,10 +4,11 @@
 //! the Windows credential vault, and exposes an `rcgen` issuer for leaf minting.
 use crate::domain::{now, ApiError, ApiResult};
 use crate::storage::Database;
+#[cfg(test)]
 use rcgen::{
-    BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
-    KeyUsagePurpose,
+    BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyUsagePurpose,
 };
+use rcgen::{Issuer, KeyPair};
 use rusqlite::OptionalExtension;
 use std::sync::Arc;
 use time::OffsetDateTime;
@@ -15,6 +16,8 @@ use time::OffsetDateTime;
 /// A loaded CA: public certificate material plus the signing issuer.
 pub(crate) struct MitmCa {
     cert_der: Vec<u8>,
+    /// Kept for tests and future trust/export affordances; leaves only need `cert_der`.
+    #[cfg_attr(not(test), allow(dead_code))]
     cert_pem: String,
     not_after: OffsetDateTime,
     issuer: Issuer<'static, KeyPair>,
@@ -79,6 +82,7 @@ impl MitmCa {
         &self.cert_der
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn cert_pem(&self) -> &str {
         &self.cert_pem
     }
