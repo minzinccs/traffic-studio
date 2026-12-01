@@ -9,6 +9,9 @@ engine.
 - Milestone 3 adds TLS interception, the host bypass list and decrypted flow capture.
 - Milestone 4 adds the ordered rule pipeline, the unified hook ABI and the built-in
   JavaScript (`rquickjs`) script adapter.
+- Milestone 5 adds two more hook adapters: sandboxed WASM (Rust / TinyGo guests,
+  `wasmtime` with fuel and memory bounds) and a persistent Python worker over
+  bounded JSON-RPC on stdio.
 
 ## Module layout
 
@@ -25,6 +28,9 @@ src-tauri/src/mitm/
 src-tauri/src/scripts/
   hook.rs          Bounded rquickjs evaluator for one hook exchange
   hook_runner.js   Sandbox bootstrap: serialise request, call onRequest/onResponse
+  wasm.rs          wasmtime runner: alloc/callback ABI, fuel, memory and stack bounds
+  python.rs        Persistent Python worker: lazy spawn, JSON-RPC, timeout, reset
+  hook_worker.py   Stdio worker loop executed by the Python interpreter
 src-tauri/src/capture/mod.rs
              CaptureRuntime dispatches engine = "sidecar" | "rust"
 ```
@@ -170,13 +176,54 @@ fields are optional per field; omitted fields keep their current value. The resp
 callback receives `onResponse(request, response)` and may also answer `respond`/`drop`.
 Callback names accept snake_case and camelCase.
 
-Script rules reuse the existing `rule_set` shape: `action: "script"`, JS source in
-`body`, and `key` selecting the phase (`request`, `response` or `both`, default
-`both`). Limits: 64 KiB source, 4 MiB body, 200 headers, 8 KiB per header value,
-8 KiB URL, 1 MiB returned action. Scripts are synchronous — an `async` callback is
-rejected — and get no file, network, shell, module or `require` bindings; the runtime
-heap is 16 MiB, the stack 256 KiB and the deadline one second. Non-UTF-8 bodies are
-preserved byte-for-byte when no script replaces them.
+Script rules reuse the existing `rule_set` shape: `action: "script"`, source in
+`body`, `key` selecting the phase (`request`, `response` or `both`, default `both`)
+and the optional `adapter` selecting the runtime:
+
+| `adapter` | `body` | Isolation |
+| --- | --- | --- |
+| `js` (default) | JavaScript source | `rquickjs`: fresh context, no bindings, 16 MiB heap, 256 KiB stack, 1 s interrupt |
+| `wasm` | base64 binary module (optional `data:application/wasm;base64,` prefix), ≤512 KiB decoded / 720 KiB encoded | `wasmtime`: no imports/WASI, 5M fuel, 16 MiB memory, 512 KiB stack, fresh instance per call |
+| `python` | Python source | **none** — a persistent worker runs with the app's own privileges |
+
+Shared limits across adapters: 4 MiB body, 200 headers, 8 KiB per header value,
+8 KiB URL, 1 MiB returned action, 256 KiB input and one second per call. Non-UTF-8
+bodies are preserved byte-for-byte when no script replaces them.
+
+### WASM guest contract
+
+Guests are ordinary `wasm32` modules without WASI imports (Rust `#[no_mangle]
+extern "C"` or TinyGo with `-target=wasm-unknown`). They must export:
+
+```wat
+(memory (export "memory") 1)                 ;; linear memory
+(func (export "alloc") (param i32) (result i32))   ;; input buffer offset
+(func (export "on_request")  (param i32 i32) (result i64))  ;; ptr, len
+(func (export "on_response") (param i32 i32) (result i64))  ;; optional
+;; optional: (func (export "dealloc") (param i32 i32))
+```
+
+The host writes the input JSON at the `alloc` result, then calls the phase export
+with `(ptr, len)`. Return `0` for `continue`, or pack the reply as
+`(ptr << 32) | len`; those bytes must be a JSON action. A guest may also export
+`onRequest`/`onResponse` instead. A module that imports anything fails to
+instantiate, and fuel exhaustion is reported as `<rule-id>:script-error` (fail-open).
+
+### Python worker
+
+The first call starts the interpreter (`-u -B`) and reuses it for later calls, so
+module-level state persists between exchanges for that rule. Requests are one JSON
+object per line (`id`, `phase`, `source`, `input`), replies are one bounded line
+(`ok`/`result` or `ok:false`/`error`). An error, crash or one-second timeout kills
+the worker; the next call starts a fresh process. The interpreter is the bundled
+`.runtime` Python from `capture-runtime.json`, or `TRAFFIC_STUDIO_PYTHON` when set.
+When no interpreter is found, compiling a rule set with Python hooks fails with
+`unsupported` instead of silently degrading the rule to `continue`.
+
+Python hooks are **not sandboxed**: `import os` and the filesystem are available to
+the script under the application's account. Only use Python rules authored by the
+local operator; untrusted rules belong in the WASM adapter. The UI/docs must state
+this instead of implying all script adapters are equal.
 
 ## Capability matrix
 
@@ -190,7 +237,9 @@ preserved byte-for-byte when no script replaces them.
 | Decrypted flows through the sidecar event contract | yes |
 | Ordered rule pipeline (`host-filter → hosts → block → rewrite → map → throttle → script`) | yes |
 | Rule actions: `host-filter`, `hosts`, `drop`, `mock`, `redirect`, `request/response-header`, `request/response-body`, `map-remote`, `gateway`, `mirror`, `delay` | yes |
-| Script rules (built-in JS `rquickjs` adapter, request and response hooks) | yes |
+| Script rules with the built-in JS adapter (`rquickjs`, request and response hooks) | yes |
+| Script rules with the WASM adapter (`wasmtime`, Rust/TinyGo guests, fuel + memory bounds) | yes |
+| Script rules with the Python worker adapter (persistent stdio JSON-RPC, 1 s timeout) | yes — interpreter required (`unsupported` at apply time otherwise), **not sandboxed** |
 | Breakpoints (`breakpoint`, `response-breakpoint`) | **no** — rejected with `unsupported` |
 | Rule control command (`rules`) | yes — compiled and swapped live |
 | Breakpoint control command (`decision`) | **no** — `unsupported` |
@@ -269,13 +318,14 @@ message.) When the applied rule set is non-empty the status appends
 No React surface selects `engine: "rust"` yet: the option is exercised by the Rust
 tests, so the UI still presents the sidecar path as the only real capture engine.
 Rules themselves are still edited as raw JSON in the existing native rules view; the
-new `host-filter`/`hosts`/`script` actions are not exposed as form controls.
+`host-filter`/`hosts`/`script` actions and the `adapter` field are not exposed as form
+controls, so the Python "not sandboxed" warning lives in these docs rather than the UI.
 
 ## Next slices
 
 1. **UI selection** for the Rust engine plus honest capability copy (engine toggle,
    `ssl_intercept`, bypass list, applied rule summary), gated on the CA being
    trust-installed.
-2. **More hook adapters** behind the same ABI: WASM (Go/Rust) and Python workers, with
-   the same deadline/limit envelope as the built-in JS runtime.
+2. **Rule editor support** for the pipeline actions and script adapters, including a
+   prominent isolation note for Python rules and a module picker for WASM.
 3. **HTTP/2 and upgrades** on the decrypted path, and configurable cache TTL/size.
