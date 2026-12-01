@@ -31,6 +31,8 @@ time = { version = "0.3", features = ["formatting", "parsing"] }
 digest_auth = "0.3"
 # Isolated API scripts, without native/module/OS bindings (MIT).
 rquickjs = { version = "0.14", default-features = false }
+# Sandboxed WASM hook scripts with fuel/memory bounds (Apache-2.0 WITH LLVM-exception).
+wasmtime = { version = "51", default-features = false, features = ["cranelift", "runtime", "std"] }
 tempfile = "3"
 # Real WS/SSE streaming transport and bounded asynchronous message handling (MIT).
 tokio-tungstenite = { version = "0.30", features = ["native-tls"] }
@@ -42,6 +44,10 @@ flate2 = "1"
 brotli = "8"
 # Safe, bounded Charles XML session exchange parser; no DTD/entity resolution (MIT).
 quick-xml = "0.42"
+
+[dev-dependencies]
+# Test-only WAT → WASM assembly for hook adapter fixtures.
+wat = "1"
 
 [target.'cfg(windows)'.dependencies]
 rfd = { version = "0.17", default-features = false }

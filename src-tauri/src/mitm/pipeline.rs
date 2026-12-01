@@ -16,8 +16,8 @@
 //! `<rule-id>:script-error` and the exchange continues unchanged.
 
 use super::hook::{
-    Hook, HookAction, HookHeader, HookPhase, HookRequest, HookResponse, JsHook, RequestPatch,
-    ResponsePatch,
+    Hook, HookAction, HookHeader, HookPhase, HookRequest, HookResponse, JsHook, PythonHook,
+    RequestPatch, ResponsePatch, WasmHook,
 };
 use crate::domain::{ApiError, ApiResult};
 use crate::rules::Rule;
@@ -65,7 +65,7 @@ impl Stage {
 /// A compiled rule plus its script adapter, if any.
 struct RuleEntry {
     rule: Rule,
-    hook: Option<JsHook>,
+    hook: Option<Box<dyn Hook>>,
 }
 
 /// A response produced locally (mock, redirect or a script `respond`).
@@ -104,8 +104,22 @@ impl Pipeline {
         crate::rules::validate_for_engine(&rules, true)?;
         let mut entries = Vec::with_capacity(rules.len());
         for rule in rules {
-            let hook = if rule.action == "script" {
-                Some(JsHook::new(&rule.body, HookPhase::parse(&rule.key)?)?)
+            let hook: Option<Box<dyn Hook>> = if rule.action == "script" {
+                let phase = HookPhase::parse(&rule.key)?;
+                Some(match rule.adapter.as_str() {
+                    "" | "js" => Box::new(JsHook::new(&rule.body, phase)?),
+                    "wasm" => Box::new(WasmHook::new(
+                        &crate::rules::wasm_module(&rule.body)?,
+                        phase,
+                    )?),
+                    "python" => Box::new(PythonHook::new(&rule.body, phase)?),
+                    _ => {
+                        return Err(ApiError::new(
+                            "validation",
+                            "Script rule adapter must be js, wasm or python.",
+                        ))
+                    }
+                })
             } else {
                 None
             };
@@ -800,6 +814,51 @@ mod tests {
             .apply_request(&client(), &mut drop_request, &mut trace)
             .await;
         assert!(matches!(outcome, RequestOutcome::Drop));
+    }
+
+    #[tokio::test]
+    async fn wasm_and_python_scripts_use_the_same_hook_abi() {
+        use base64::Engine as _;
+
+        let action = r#"{"action":"modify","request":{"body":"wasm body"}}"#;
+        let wat = format!(
+            r#"(module
+  (memory (export "memory") 1)
+  (data (i32.const 0) "{}")
+  (func (export "alloc") (param i32) (result i32) i32.const 4096)
+  (func (export "on_request") (param i32 i32) (result i64) i64.const {}))"#,
+            action.replace('"', "\\\""),
+            action.len()
+        );
+        let encoded =
+            base64::engine::general_purpose::STANDARD.encode(wat::parse_str(&wat).expect("wat"));
+        let pipeline = compile(json!([{
+            "id": SCRIPT, "enabled": true, "match": "/wasm", "action": "script",
+            "adapter": "wasm", "key": "request", "body": encoded
+        }]));
+        let mut wasm_request = request("http://example.test/wasm");
+        let mut trace = Vec::new();
+        pipeline
+            .apply_request(&client(), &mut wasm_request, &mut trace)
+            .await;
+        assert_eq!(wasm_request.body.as_deref(), Some("wasm body"));
+        assert_eq!(trace, vec![SCRIPT]);
+
+        if !crate::scripts::python_available() {
+            return;
+        }
+        let pipeline = compile(json!([{
+            "id": SCRIPT, "enabled": true, "match": "/python", "action": "script",
+            "adapter": "python", "key": "request",
+            "body": "def on_request(request):\n    return {'action': 'modify', 'request': {'body': 'python body'}}\n"
+        }]));
+        let mut python_request = request("http://example.test/python");
+        let mut trace = Vec::new();
+        pipeline
+            .apply_request(&client(), &mut python_request, &mut trace)
+            .await;
+        assert_eq!(python_request.body.as_deref(), Some("python body"));
+        assert_eq!(trace, vec![SCRIPT]);
     }
 
     #[tokio::test]

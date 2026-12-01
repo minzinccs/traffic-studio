@@ -13,6 +13,10 @@ use std::{
 
 mod hook;
 pub use hook::run_hook;
+mod python;
+pub use python::{available as python_available, PythonRunner};
+mod wasm;
+pub use wasm::WasmRunner;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

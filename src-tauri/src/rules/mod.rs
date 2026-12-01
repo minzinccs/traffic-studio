@@ -1,6 +1,13 @@
 use crate::{domain::*, storage::Database};
+use base64::Engine as _;
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
+
+/// Base64 body ceiling for WASM rule modules (fits the 1 MB document limit).
+pub(crate) const WASM_BODY_LIMIT: usize = 720 * 1024;
+/// Decoded WASM module ceiling.
+pub(crate) const WASM_MODULE_LIMIT: usize = 512 * 1024;
+
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Rule {
@@ -13,6 +20,8 @@ pub struct Rule {
     pub(crate) action: String,
     #[serde(default)]
     pub(crate) key: String,
+    #[serde(default)]
+    pub(crate) adapter: String,
     #[serde(default)]
     pub(crate) value: String,
     #[serde(default)]
@@ -90,7 +99,12 @@ pub fn validate(rules: &[Rule]) -> ApiResult<()> {
                 ));
             }
         }
-        total += rule.body.len() + rule.value.len() + rule.target.len() + rule.matcher.len();
+        total += rule.value.len() + rule.target.len() + rule.matcher.len();
+        // WASM bodies carry binary modules; they are bounded separately instead
+        // of counting against the 200 KiB text budget.
+        if !(rule.action == "script" && rule.adapter == "wasm") {
+            total += rule.body.len();
+        }
         if total > 200 * 1024 || rule.delay_ms > 30000 {
             return Err(ApiError::new(
                 "validation",
@@ -161,11 +175,24 @@ pub fn validate(rules: &[Rule]) -> ApiResult<()> {
             ));
         }
         if rule.action == "script" {
-            if rule.body.is_empty() || rule.body.len() > 64 * 1024 {
-                return Err(ApiError::new(
-                    "validation",
-                    "Script rules need 1 byte to 64 KiB of JavaScript in body.",
-                ));
+            match rule.adapter.as_str() {
+                "" | "js" | "python" => {
+                    if rule.body.is_empty() || rule.body.len() > 64 * 1024 {
+                        return Err(ApiError::new(
+                            "validation",
+                            "Script rules need 1 byte to 64 KiB of script source in body.",
+                        ));
+                    }
+                }
+                "wasm" => {
+                    wasm_module(&rule.body)?;
+                }
+                _ => {
+                    return Err(ApiError::new(
+                        "validation",
+                        "Script rule adapter must be js, wasm or python.",
+                    ))
+                }
             }
             if !matches!(
                 rule.key.to_ascii_lowercase().as_str(),
@@ -176,6 +203,11 @@ pub fn validate(rules: &[Rule]) -> ApiResult<()> {
                     "Script rule phase (key) must be request, response or both.",
                 ));
             }
+        } else if !rule.adapter.is_empty() {
+            return Err(ApiError::new(
+                "validation",
+                "Only script rules use an adapter.",
+            ));
         }
     }
     Ok(())
@@ -202,6 +234,38 @@ pub fn validate_for_engine(rules: &[Rule], rust: bool) -> ApiResult<()> {
         }
     }
     Ok(())
+}
+
+/// Decode the base64 WASM module stored in a script rule's `body`.
+///
+/// Accepts an optional `data:application/wasm;base64,` prefix so pasted modules
+/// work, and rejects anything that is not a binary WebAssembly module.
+pub(crate) fn wasm_module(body: &str) -> ApiResult<Vec<u8>> {
+    if body.len() > WASM_BODY_LIMIT {
+        return Err(ApiError::new(
+            "validation",
+            "WASM script bodies are limited to 720 KiB of base64.",
+        ));
+    }
+    let trimmed = body.trim();
+    let encoded = trimmed
+        .strip_prefix("data:application/wasm;base64,")
+        .unwrap_or(trimmed);
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|_| {
+            ApiError::new(
+                "validation",
+                "WASM script body must be base64-encoded binary.",
+            )
+        })?;
+    if bytes.len() > WASM_MODULE_LIMIT || !bytes.starts_with(b"\0asm") {
+        return Err(ApiError::new(
+            "validation",
+            "WASM script body must be a binary module of at most 512 KiB.",
+        ));
+    }
+    Ok(bytes)
 }
 
 /// Parse a `host[:port]` authority (IPv6 in brackets, no scheme or path).
@@ -415,5 +479,54 @@ mod tests {
         let parsed: Vec<Rule> =
             serde_json::from_value(rules("function onRequest(){}", "later")).unwrap();
         assert_eq!(validate(&parsed).unwrap_err().code, "validation");
+    }
+
+    #[test]
+    fn script_adapters_are_validated() {
+        use base64::Engine as _;
+        let rule = |action: &str, adapter: &str, body: &str| -> Vec<Rule> {
+            serde_json::from_value(serde_json::json!([{
+                "id": uuid::Uuid::new_v4().to_string(),
+                "enabled": true,
+                "match": "/",
+                "action": action,
+                "adapter": adapter,
+                "key": "request",
+                "body": body
+            }]))
+            .unwrap()
+        };
+        validate(&rule("script", "", "x")).unwrap();
+        validate(&rule("script", "js", "x")).unwrap();
+        validate(&rule("script", "python", "x")).unwrap();
+        let module = base64::engine::general_purpose::STANDARD.encode(b"\0asm\x01\0\0\0");
+        validate(&rule("script", "wasm", &module)).unwrap();
+        let prefixed = format!("data:application/wasm;base64,{module}");
+        validate(&rule("script", "wasm", &prefixed)).unwrap();
+
+        for adapter in ["lua", "wasm-time"] {
+            assert_eq!(
+                validate(&rule("script", adapter, "x")).unwrap_err().code,
+                "validation",
+                "{adapter}"
+            );
+        }
+        assert_eq!(
+            validate(&rule("script", "wasm", "not base64!"))
+                .unwrap_err()
+                .code,
+            "validation"
+        );
+        assert_eq!(
+            validate(&rule("script", "wasm", "eA==")).unwrap_err().code,
+            "validation"
+        );
+        assert_eq!(
+            validate(&rule("request-header", "js", ""))
+                .unwrap_err()
+                .code,
+            "validation"
+        );
+        assert_eq!(wasm_module(&module).unwrap(), b"\0asm\x01\0\0\0");
     }
 }

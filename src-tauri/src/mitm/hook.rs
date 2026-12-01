@@ -340,6 +340,10 @@ impl HookPhase {
 
 /// One script adapter. The pipeline calls exactly one phase method per leg.
 pub trait Hook: Send + Sync {
+    /// Whether this rule opted into the request leg.
+    fn handles_request(&self) -> bool;
+    /// Whether this rule opted into the response leg.
+    fn handles_response(&self) -> bool;
     fn on_request(&self, request: &HookRequest) -> ApiResult<HookAction>;
     fn on_response(&self, request: &HookRequest, response: &HookResponse) -> ApiResult<HookAction>;
 }
@@ -363,28 +367,19 @@ impl JsHook {
             phase,
         })
     }
-    /// Whether this rule opted into the request leg.
-    pub fn handles_request(&self) -> bool {
-        self.phase.request()
-    }
-    /// Whether this rule opted into the response leg.
-    pub fn handles_response(&self) -> bool {
-        self.phase.response()
-    }
     fn call(&self, phase: &str, payload: serde_json::Value) -> ApiResult<HookAction> {
         let value = crate::scripts::run_hook(phase, &self.source, &payload)?;
-        let action: HookAction = serde_json::from_value(value).map_err(|_| {
-            ApiError::new(
-                "script",
-                "Hook returned an unsupported action. Use continue, modify, respond or drop.",
-            )
-        })?;
-        action.validate()?;
-        Ok(action)
+        action_from_value(value)
     }
 }
 
 impl Hook for JsHook {
+    fn handles_request(&self) -> bool {
+        self.phase.request()
+    }
+    fn handles_response(&self) -> bool {
+        self.phase.response()
+    }
     fn on_request(&self, request: &HookRequest) -> ApiResult<HookAction> {
         if !self.phase.request() {
             return Ok(HookAction::Continue);
@@ -400,6 +395,107 @@ impl Hook for JsHook {
             serde_json::json!({ "request": request, "response": response }),
         )
     }
+}
+
+/// Sandboxed WASM adapter (Rust / TinyGo guests) with fuel and memory bounds.
+pub struct WasmHook {
+    runner: crate::scripts::WasmRunner,
+    phase: HookPhase,
+}
+
+impl WasmHook {
+    pub fn new(module: &[u8], phase: HookPhase) -> ApiResult<Self> {
+        Ok(Self {
+            runner: crate::scripts::WasmRunner::new(module)?,
+            phase,
+        })
+    }
+    fn call(&self, phase: &str, payload: serde_json::Value) -> ApiResult<HookAction> {
+        action_from_value(self.runner.run(phase, &payload)?)
+    }
+}
+
+impl Hook for WasmHook {
+    fn handles_request(&self) -> bool {
+        self.phase.request()
+    }
+    fn handles_response(&self) -> bool {
+        self.phase.response()
+    }
+    fn on_request(&self, request: &HookRequest) -> ApiResult<HookAction> {
+        if !self.phase.request() {
+            return Ok(HookAction::Continue);
+        }
+        self.call("request", serde_json::json!({ "request": request }))
+    }
+    fn on_response(&self, request: &HookRequest, response: &HookResponse) -> ApiResult<HookAction> {
+        if !self.phase.response() {
+            return Ok(HookAction::Continue);
+        }
+        self.call(
+            "response",
+            serde_json::json!({ "request": request, "response": response }),
+        )
+    }
+}
+
+/// Persistent Python worker adapter. Not a sandbox; documented as such.
+pub struct PythonHook {
+    runner: crate::scripts::PythonRunner,
+    phase: HookPhase,
+}
+
+impl PythonHook {
+    pub fn new(source: &str, phase: HookPhase) -> ApiResult<Self> {
+        if !crate::scripts::python_available() {
+            return Err(ApiError::new(
+                "unsupported",
+                "Python hook rules need a local Python runtime. Install the bundled runtime or set TRAFFIC_STUDIO_PYTHON.",
+            ));
+        }
+        Ok(Self {
+            runner: crate::scripts::PythonRunner::new(source)?,
+            phase,
+        })
+    }
+    fn call(&self, phase: &str, payload: serde_json::Value) -> ApiResult<HookAction> {
+        action_from_value(self.runner.run(phase, &payload)?)
+    }
+}
+
+impl Hook for PythonHook {
+    fn handles_request(&self) -> bool {
+        self.phase.request()
+    }
+    fn handles_response(&self) -> bool {
+        self.phase.response()
+    }
+    fn on_request(&self, request: &HookRequest) -> ApiResult<HookAction> {
+        if !self.phase.request() {
+            return Ok(HookAction::Continue);
+        }
+        self.call("request", serde_json::json!({ "request": request }))
+    }
+    fn on_response(&self, request: &HookRequest, response: &HookResponse) -> ApiResult<HookAction> {
+        if !self.phase.response() {
+            return Ok(HookAction::Continue);
+        }
+        self.call(
+            "response",
+            serde_json::json!({ "request": request, "response": response }),
+        )
+    }
+}
+
+fn action_from_value(value: serde_json::Value) -> ApiResult<HookAction> {
+    let action: HookAction = serde_json::from_value(value).map_err(|_| {
+        ApiError::new(
+            "script",
+            "Hook returned an unsupported action. Use continue, modify, respond or drop.",
+        )
+    })?;
+    action.validate()?;
+    Ok(action)
 }
 
 #[cfg(test)]
