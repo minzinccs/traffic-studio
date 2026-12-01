@@ -32,9 +32,9 @@ use tokio::{
 mod bypass;
 mod ca;
 mod hello;
-mod tls;
 #[cfg(test)]
 mod tests;
+mod tls;
 
 /// Body limit shared with the sidecar's `body_size_limit=64m` setting.
 pub const MAX_BODY: usize = 64 * 1024 * 1024;
