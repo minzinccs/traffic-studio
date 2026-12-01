@@ -1,8 +1,9 @@
 import { UiText } from '../localization';
 import { Button } from '../../shell/Button';
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, useCallback, type CSSProperties, type MouseEvent } from 'react';
 import { Bookmark, Braces, Columns3, Copy, Eye, FileCode2, Globe2, GripVertical, RotateCcw, Star, X } from 'lucide-react';
 import type { Flow } from '../../domain/types';
+import { sameWindow, scrollTopForIndex, virtualWindow, type VirtualWindowRange } from './virtualWindow';
 import './trafficTable.css';
 
 type ColumnId = 'id' | 'favorite' | 'bookmark' | 'method' | 'url' | 'application' | 'status' | 'type' | 'duration' | 'size' | 'device' | 'scheme';
@@ -42,13 +43,26 @@ export function TrafficTable({ flows, selectedFlow, favoriteIds, trackedIds, onS
 }) {
   const rowHeight = density === 'comfortable' ? 40 : 32;
   const viewport = useRef<HTMLDivElement>(null);
-  const [scrollTop, setScrollTop] = useState(0);
+  const head = useRef<HTMLDivElement>(null);
   const [viewportHeight, setViewportHeight] = useState(600);
+  const [headerHeight, setHeaderHeight] = useState(34);
+  const [range, setRange] = useState<VirtualWindowRange>({ start: 0, end: 0, paddingTop: 0, paddingBottom: 0, visibleRows: 0 });
+  const rangeRef = useRef(range);
+  const frame = useRef<number | null>(null);
   useEffect(() => {
     const element = viewport.current;
     if (!element) return;
     const observer = new ResizeObserver(() => setViewportHeight(element.clientHeight));
     observer.observe(element);
+    setViewportHeight(element.clientHeight);
+    return () => observer.disconnect();
+  }, []);
+  useEffect(() => {
+    const element = head.current;
+    if (!element) return;
+    const observer = new ResizeObserver(() => setHeaderHeight(element.offsetHeight));
+    observer.observe(element);
+    setHeaderHeight(element.offsetHeight);
     return () => observer.disconnect();
   }, []);
   const [columns, setColumns] = useState(readColumns);
@@ -73,8 +87,30 @@ export function TrafficTable({ flows, selectedFlow, favoriteIds, trackedIds, onS
     };
     return [...flows].sort((a, b) => { const left = value(a); const right = value(b); const result = typeof left === 'number' && typeof right === 'number' ? left - right : String(left).localeCompare(String(right)); return result * sort.direction || a.id - b.id; });
   }, [flows, sort, favoriteIds, trackedIds]);
-  const startRow = Math.min(Math.max(0, sortedFlows.length - 1), Math.max(0, Math.floor((scrollTop - 34) / rowHeight) - 8));
-  const endRow = Math.min(sortedFlows.length, startRow + Math.ceil(viewportHeight / rowHeight) + 16);
+  // Recompute the mounted row window from the live scroll offset. The window is
+  // derived state, so we only call setRange when the row range actually changes.
+  const reconcile = useCallback(() => {
+    frame.current = null;
+    const element = viewport.current;
+    const next = virtualWindow({ count: sortedFlows.length, rowHeight, headerHeight, scrollTop: element?.scrollTop ?? 0, viewportHeight });
+    if (!sameWindow(rangeRef.current, next)) {
+      rangeRef.current = next;
+      setRange(next);
+    }
+  }, [sortedFlows.length, rowHeight, headerHeight, viewportHeight]);
+  useEffect(() => {
+    reconcile();
+    return () => {
+      if (frame.current !== null) cancelAnimationFrame(frame.current);
+      frame.current = null;
+    };
+  }, [reconcile]);
+  function handleScroll() {
+    if (frame.current !== null) return;
+    frame.current = requestAnimationFrame(reconcile);
+  }
+  const startRow = range.start;
+  const endRow = range.end;
   useEffect(() => { localStorage.setItem(storageKey, JSON.stringify(columns)); }, [columns]);
   useEffect(() => { const key = (event: KeyboardEvent) => { if (event.key === 'Escape') { setMenuOpen(false); setRowMenu(null); setSelectedIds([]); } }; window.addEventListener('keydown', key); return () => window.removeEventListener('keydown', key); }, []);
 
@@ -154,9 +190,9 @@ export function TrafficTable({ flows, selectedFlow, favoriteIds, trackedIds, onS
         <button onClick={() => setRowMenu(null)}><X size={14} /> Close menu</button>
       </div>;
     })()}
-    <div className="traffic-table-scroll" ref={viewport} onScroll={(event) => setScrollTop(event.currentTarget.scrollTop)}><div className="traffic-grid traffic-grid-head" style={gridStyle} onContextMenu={(event) => { event.preventDefault(); setMenuOpen(true); }}>{visible.map((column) => <div key={column.id} className={`traffic-head-cell ${dragged === column.id ? 'dragging' : ''}`} draggable onDragStart={(event) => { setDragged(column.id); event.dataTransfer.effectAllowed = 'move'; }} onDragOver={(event) => event.preventDefault()} onDrop={(event) => { event.preventDefault(); if (dragged) moveColumn(dragged, column.id); setDragged(null); }} onDragEnd={() => setDragged(null)} title={`Drag to reorder ${column.label}; click to sort; drag right edge to resize; right click for columns`}><GripVertical size={11} /><button className="traffic-sort-button" onClick={() => sortBy(column.id)} aria-label={`Sort by ${column.label}`}>{column.label}{sort?.id === column.id && (sort.direction === 1 ? ' ↑' : ' ↓')}</button><span className="traffic-column-resize" role="separator" aria-label={`Resize ${column.label} column`} aria-orientation="vertical" tabIndex={0} onPointerDown={(event) => startResize(event, column)} onKeyDown={(event) => { if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') setColumns((current) => current.map((item) => item.id === column.id ? { ...item, width: Math.min(480, Math.max(42, item.width + (event.key === 'ArrowRight' ? 12 : -12))) } : item)); }} /></div>)}</div>
-      <div aria-hidden="true" style={{ height: startRow * rowHeight }} />{sortedFlows.slice(startRow, endRow).map((flow, rowIndex) => <div key={flow.id} className={`traffic-grid traffic-grid-row ${selectedFlow === flow.id ? 'selected' : ''} ${selectedIds.includes(flow.id) ? 'multi-selected' : ''}`} style={{ ...gridStyle, height: rowHeight }} data-flow-id={flow.id} data-stripe={(startRow + rowIndex) % 2} role="button" tabIndex={0} aria-label={`${flow.method} ${flow.host}${flow.path}, ${flow.status}`} onClick={(event) => selectRow(event, flow.id)} onContextMenu={(event) => { event.preventDefault(); if (!selectedIds.includes(flow.id)) setSelectedIds([flow.id]); setRowMenu({ id: flow.id, x: event.clientX, y: event.clientY }); }} onKeyDown={(event) => { if (event.target !== event.currentTarget) return; if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) { event.preventDefault(); const index = sortedFlows.findIndex(f => f.id === flow.id); const target = event.key === 'Home' ? 0 : event.key === 'End' ? sortedFlows.length - 1 : Math.max(0, Math.min(sortedFlows.length - 1, index + (event.key === 'ArrowDown' ? 1 : -1))); const next = sortedFlows[target]; if (next) { onSelectFlow(next.id); setSelectedIds([next.id]); viewport.current?.scrollTo({ top: target * rowHeight }); window.requestAnimationFrame(() => viewport.current?.querySelector<HTMLElement>(`[data-flow-id="${next.id}"]`)?.focus()); } } if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onSelectFlow(flow.id); setSelectedIds([flow.id]); } }}>{visible.map((column) => <div key={column.id} className="traffic-grid-cell">{cell(flow, column.id)}</div>)}</div>)}
-      <div aria-hidden="true" style={{ height: (sortedFlows.length - endRow) * rowHeight }} />
+    <div className="traffic-table-scroll" ref={viewport} onScroll={handleScroll}><div className="traffic-grid traffic-grid-head" ref={head} style={gridStyle} onContextMenu={(event) => { event.preventDefault(); setMenuOpen(true); }}>{visible.map((column) => <div key={column.id} className={`traffic-head-cell ${dragged === column.id ? 'dragging' : ''}`} draggable onDragStart={(event) => { setDragged(column.id); event.dataTransfer.effectAllowed = 'move'; }} onDragOver={(event) => event.preventDefault()} onDrop={(event) => { event.preventDefault(); if (dragged) moveColumn(dragged, column.id); setDragged(null); }} onDragEnd={() => setDragged(null)} title={`Drag to reorder ${column.label}; click to sort; drag right edge to resize; right click for columns`}><GripVertical size={11} /><button className="traffic-sort-button" onClick={() => sortBy(column.id)} aria-label={`Sort by ${column.label}`}>{column.label}{sort?.id === column.id && (sort.direction === 1 ? ' ↑' : ' ↓')}</button><span className="traffic-column-resize" role="separator" aria-label={`Resize ${column.label} column`} aria-orientation="vertical" tabIndex={0} onPointerDown={(event) => startResize(event, column)} onKeyDown={(event) => { if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') setColumns((current) => current.map((item) => item.id === column.id ? { ...item, width: Math.min(480, Math.max(42, item.width + (event.key === 'ArrowRight' ? 12 : -12))) } : item)); }} /></div>)}</div>
+      <div aria-hidden="true" style={{ height: range.paddingTop }} />{sortedFlows.slice(startRow, endRow).map((flow, rowIndex) => <div key={flow.id} className={`traffic-grid traffic-grid-row ${selectedFlow === flow.id ? 'selected' : ''} ${selectedIds.includes(flow.id) ? 'multi-selected' : ''}`} style={{ ...gridStyle, height: rowHeight }} data-flow-id={flow.id} data-stripe={(startRow + rowIndex) % 2} role="button" tabIndex={0} aria-label={`${flow.method} ${flow.host}${flow.path}, ${flow.status}`} onClick={(event) => selectRow(event, flow.id)} onContextMenu={(event) => { event.preventDefault(); if (!selectedIds.includes(flow.id)) setSelectedIds([flow.id]); setRowMenu({ id: flow.id, x: event.clientX, y: event.clientY }); }} onKeyDown={(event) => { if (event.target !== event.currentTarget) return; if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) { event.preventDefault(); const index = sortedFlows.findIndex(f => f.id === flow.id); const target = event.key === 'Home' ? 0 : event.key === 'End' ? sortedFlows.length - 1 : Math.max(0, Math.min(sortedFlows.length - 1, index + (event.key === 'ArrowDown' ? 1 : -1))); const next = sortedFlows[target]; if (next) { onSelectFlow(next.id); setSelectedIds([next.id]); const element = viewport.current; element?.scrollTo({ top: scrollTopForIndex(target, { count: sortedFlows.length, rowHeight, headerHeight, viewportHeight, scrollTop: element.scrollTop }) }); window.requestAnimationFrame(() => viewport.current?.querySelector<HTMLElement>(`[data-flow-id="${next.id}"]`)?.focus()); } } if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onSelectFlow(flow.id); setSelectedIds([flow.id]); } }}>{visible.map((column) => <div key={column.id} className="traffic-grid-cell">{cell(flow, column.id)}</div>)}</div>)}
+      <div aria-hidden="true" style={{ height: range.paddingBottom }} />
       {flows.length === 0 && <div className="no-results">No requests match the selected filter. <button onClick={onClearFilters}>Clear filters and search</button></div>}
     </div>
   </div>;
