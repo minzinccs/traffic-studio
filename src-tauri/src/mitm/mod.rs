@@ -29,6 +29,10 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{TcpListener, TcpStream},
 };
+mod bypass;
+mod ca;
+mod hello;
+mod tls;
 #[cfg(test)]
 mod tests;
 
