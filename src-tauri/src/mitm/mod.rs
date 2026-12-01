@@ -1,9 +1,20 @@
-//! Loopback MITM core v0.
+//! Loopback MITM core.
 //!
-//! Scope is deliberately narrow: plain HTTP/1.1 forwarding in absolute-form and
-//! CONNECT tunnelling. There is no TLS interception, no rule pipeline and no
-//! breakpoint support yet. Captured HTTP flows are spooled to disk and handed to
-//! the database through the same event contract the Python sidecar uses.
+//! Plain HTTP/1.1 requests are forwarded in absolute-form, and CONNECT tunnels are
+//! either kept opaque or terminated locally with a minted per-host certificate.
+//! When a certificate cache is configured the engine reads the client's
+//! ClientHello, mints a leaf for the SNI (or for the CONNECT authority when the
+//! client speaks to an IP literal without SNI), completes the TLS handshake and
+//! records every decrypted HTTP/1.1 exchange as a flow.
+//!
+//! Interception is best effort and always reversible: a bypassed host, a host the
+//! local CA cannot sign, or a client that turns out not to speak TLS falls back to
+//! the opaque byte tunnel with every byte already read replayed upstream. Bypassed,
+//! failed and plain tunnelled connections record no flow, so no synthetic data is
+//! ever reported. HTTP/2 is not supported: intercepted streams are limited to
+//! `http/1.1` through ALPN, and a cleartext HTTP/2 preface is rejected. Captured
+//! HTTP flows are spooled to disk and handed to the database through the same
+//! event contract the Python sidecar uses.
 use crate::domain::{now, ApiError, ApiResult};
 use bytes::Bytes;
 use futures_util::StreamExt;
@@ -36,17 +47,27 @@ mod hello;
 mod tests;
 mod tls;
 
+// Crate-facing surface for `crate::capture`, which builds the cache outside these
+// modules. Until that wiring lands the re-exports have no in-crate caller.
+#[allow(unused_imports)]
+pub(crate) use ca::MitmCa;
+#[allow(unused_imports)]
+pub(crate) use tls::{CertCache, DEFAULT_CAPACITY, DEFAULT_TTL};
+
 /// Body limit shared with the sidecar's `body_size_limit=64m` setting.
 pub const MAX_BODY: usize = 64 * 1024 * 1024;
 /// Hard forwarding ceiling so a loopback client cannot exhaust memory.
 const HARD_BODY_LIMIT: usize = 512 * 1024 * 1024;
 const HEAD_LIMIT: usize = 64 * 1024;
+/// Upper bound on the TLS bytes buffered while sniffing a CONNECT ClientHello.
+const HELLO_LIMIT: usize = 64 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 /// Bounded event queue; overflow is reported through `droppedEvents`.
 pub const EVENT_QUEUE: usize = 128;
 const ORIGIN_FORM_MESSAGE: &str = "Origin-form requests are not proxied. Point the client at this port as an HTTP proxy so requests arrive in absolute-form (http://host/path).";
-const TLS_MESSAGE: &str = "This port is an HTTP proxy for the Rust capture core. TLS interception is not implemented: HTTPS clients must use CONNECT.";
+const DECRYPTED_TARGET_MESSAGE: &str = "Decrypted HTTPS requests must use origin-form targets (for example GET /path?query) instead of absolute-form URLs.";
+const TLS_MESSAGE: &str = "This port is the Traffic Studio capture proxy, not an HTTPS origin. HTTPS clients must send CONNECT; raw TLS on the listener port is rejected. CONNECT is intercepted only when the local CA is configured, and HTTP/2 is not supported.";
 /// Configuration for a single loopback listener.
 pub struct MitmConfig {
     pub port: u16,
@@ -147,6 +168,10 @@ struct State {
     client: reqwest::Client,
     spool: PathBuf,
     events: SyncSender<Value>,
+    /// `Some` terminates CONNECT with a minted certificate, `None` stays opaque.
+    tls: Option<Arc<CertCache>>,
+    /// Hosts that always stay opaque tunnels, even when interception is on.
+    bypass: Vec<String>,
     dropped: AtomicU64,
 }
 fn run(
@@ -178,6 +203,8 @@ fn run(
             client,
             spool: config.spool,
             events: config.events,
+            tls: config.tls,
+            bypass: config.bypass,
             dropped: AtomicU64::new(0),
         });
         let mut connections = tokio::task::JoinSet::new();
@@ -227,7 +254,7 @@ async fn serve(state: Arc<State>, mut socket: TcpStream, peer: SocketAddr) {
         return;
     }
     if line.starts_with("CONNECT ") {
-        tunnel(socket, head).await;
+        tunnel(state, socket, peer, head).await;
         return;
     }
     let target = line.split_whitespace().nth(1).unwrap_or("");
@@ -245,7 +272,7 @@ async fn serve(state: Arc<State>, mut socket: TcpStream, peer: SocketAddr) {
         return;
     }
     let io = TokioIo::new(Prefixed::new(head, socket));
-    let service = service_fn(move |request| proxy_http(state.clone(), peer, request));
+    let service = service_fn(move |request| proxy_http(state.clone(), peer, request, None));
     let _ = hyper::server::conn::http1::Builder::new()
         .serve_connection(io, service)
         .await;
@@ -307,6 +334,13 @@ impl AsyncWrite for Prefixed {
         self.inner.is_write_vectored()
     }
 }
+/// Routing for a request decrypted from an intercepted CONNECT tunnel.
+struct HttpsTarget {
+    /// `https://<authority>`, with the authority exactly as the client sent it.
+    url_prefix: String,
+    host: String,
+    port: u16,
+}
 async fn read_head(socket: &mut TcpStream) -> Option<Vec<u8>> {
     let deadline = tokio::time::Instant::now() + HEAD_TIMEOUT;
     let mut head = Vec::with_capacity(1024);
@@ -328,8 +362,13 @@ async fn read_head(socket: &mut TcpStream) -> Option<Vec<u8>> {
         head.extend_from_slice(&buffer[..read]);
     }
 }
-/// CONNECT is a byte tunnel: no HTTP flow is recorded because nothing is decrypted.
-async fn tunnel(socket: TcpStream, head: Vec<u8>) {
+/// CONNECT: dial the authority, acknowledge, then either stay opaque or intercept.
+///
+/// The upstream is dialled before the client is answered, so an unreachable target
+/// fails exactly like v0 did. With interception enabled the acknowledgement may
+/// still degrade into that same opaque tunnel; every byte read from the client is
+/// kept and replayed upstream on the way out.
+async fn tunnel(state: Arc<State>, socket: TcpStream, peer: SocketAddr, head: Vec<u8>) {
     let end = head
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
@@ -351,7 +390,7 @@ async fn tunnel(socket: TcpStream, head: Vec<u8>) {
         return;
     };
     let upstream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((host, port))).await;
-    let mut upstream = match upstream {
+    let upstream = match upstream {
         Ok(Ok(stream)) => stream,
         _ => {
             reply(socket, 502, "Upstream CONNECT failed.").await;
@@ -366,7 +405,80 @@ async fn tunnel(socket: TcpStream, head: Vec<u8>) {
     {
         return;
     }
-    if head.len() > end && upstream.write_all(&head[end..]).await.is_err() {
+    // Bytes pipelined behind the CONNECT head are already part of the tunnel.
+    let early = head[end..].to_vec();
+    let Some(cache) = state.tls.clone() else {
+        return opaque_tunnel(socket, upstream, &early).await;
+    };
+    let (client_hello, buffered) = read_client_hello(&mut socket, early).await;
+    let Some(client_hello) = client_hello else {
+        return opaque_tunnel(socket, upstream, &buffered).await;
+    };
+    // IP literals carry no SNI, so the CONNECT authority is the certificate name.
+    let name = client_hello.sni.unwrap_or_else(|| host.to_string());
+    if bypass::is_bypassed(&name, &state.bypass) {
+        return opaque_tunnel(socket, upstream, &buffered).await;
+    }
+    let Ok(config) = cache.server_config(&name) else {
+        // A host that cannot be minted is tunnelled, never invented into a flow.
+        return opaque_tunnel(socket, upstream, &buffered).await;
+    };
+    // Interception owns the connection from here, so the dialled upstream is dead
+    // weight; dropping it also tells the origin not to wait for a handshake.
+    drop(upstream);
+    let https = Arc::new(HttpsTarget {
+        url_prefix: format!("https://{}", target),
+        host: host.to_string(),
+        port,
+    });
+    let handshake = tokio_rustls::TlsAcceptor::from(config).accept(Prefixed::new(buffered, socket));
+    let tls = match tokio::time::timeout(CONNECT_TIMEOUT, handshake).await {
+        Ok(Ok(stream)) => stream,
+        // Nothing was decrypted, so there is nothing to record: close quietly.
+        _ => return,
+    };
+    let service =
+        service_fn(move |request| proxy_http(state.clone(), peer, request, Some(https.clone())));
+    let _ = hyper::server::conn::http1::Builder::new()
+        .serve_connection(TokioIo::new(tls), service)
+        .await;
+}
+
+/// Read from `socket` until a complete ClientHello is buffered.
+///
+/// Returns the parsed hello (only when the stream really is TLS) plus every byte
+/// read, so the caller can replay the buffer upstream on any fallback. Buffering
+/// stops at [`HELLO_LIMIT`] bytes and the whole sniffing phase is bounded by
+/// [`HEAD_TIMEOUT`]; `None` means "not a usable ClientHello" and is never fatal.
+async fn read_client_hello(
+    socket: &mut TcpStream,
+    seed: Vec<u8>,
+) -> (Option<hello::ClientHello>, Vec<u8>) {
+    let deadline = tokio::time::Instant::now() + HEAD_TIMEOUT;
+    let mut buffer = seed;
+    let mut chunk = [0u8; 4096];
+    loop {
+        match hello::parse_client_hello(&buffer) {
+            Ok(parsed) => return (Some(parsed), buffer),
+            Err(hello::HelloError::NeedMore) => {}
+            Err(_) => return (None, buffer),
+        }
+        let room = HELLO_LIMIT.saturating_sub(buffer.len());
+        if room == 0 {
+            return (None, buffer);
+        }
+        let limit = room.min(chunk.len());
+        let read = match tokio::time::timeout_at(deadline, socket.read(&mut chunk[..limit])).await {
+            Ok(Ok(read)) if read > 0 => read,
+            _ => return (None, buffer),
+        };
+        buffer.extend_from_slice(&chunk[..read]);
+    }
+}
+
+/// Keep the tunnel byte-for-byte: replay what was already read, then copy both ways.
+async fn opaque_tunnel(mut socket: TcpStream, mut upstream: TcpStream, replay: &[u8]) {
+    if !replay.is_empty() && upstream.write_all(replay).await.is_err() {
         return;
     }
     let _ = tokio::io::copy_bidirectional(&mut socket, &mut upstream).await;
@@ -421,30 +533,55 @@ fn text(status: u16, message: &str) -> Response<Full<Bytes>> {
         .body(Full::new(Bytes::from(message.to_string())))
         .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())))
 }
-/// Forward one absolute-form request with reqwest and record the resulting flow.
+/// Forward one proxied request with reqwest and record the resulting flow.
+///
+/// `https` is set for a request decrypted from an intercepted CONNECT tunnel: the
+/// target must then be origin-form and the effective URL is
+/// `https://<authority><path?query>`. Absolute-form requests on the plaintext
+/// listener carry their own URL instead.
 async fn proxy_http(
     state: Arc<State>,
     peer: SocketAddr,
     request: Request<Incoming>,
+    https: Option<Arc<HttpsTarget>>,
 ) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
     let started = Instant::now();
     let started_at = now();
     let method = request.method().clone();
     let version = format!("{:?}", request.version());
-    let target = request.uri().clone();
     let request_headers = header_items(request.headers());
     let header_map = request.headers().clone();
-    if target.scheme_str() != Some("http") {
-        return Ok(text(
-            400,
-            "Unsupported absolute-form target. Only http:// requests are forwarded; HTTPS is tunnelled via CONNECT and is not recorded.",
-        ));
-    }
-    let Some(host) = target.host().map(str::to_owned) else {
-        return Ok(text(400, "Proxy request is missing a host."));
+    let (url, host, port) = match &https {
+        Some(https) => {
+            let uri = request.uri();
+            if uri.scheme().is_some() || uri.authority().is_some() || !uri.path().starts_with('/') {
+                return Ok(text(400, DECRYPTED_TARGET_MESSAGE));
+            }
+            let path = uri
+                .path_and_query()
+                .map(|value| value.as_str())
+                .unwrap_or("/");
+            (
+                format!("{}{}", https.url_prefix, path),
+                https.host.clone(),
+                https.port,
+            )
+        }
+        None => {
+            let target = request.uri().clone();
+            if target.scheme_str() != Some("http") {
+                return Ok(text(
+                    400,
+                    "Unsupported absolute-form target. Only http:// requests are forwarded directly; HTTPS must be tunnelled with CONNECT.",
+                ));
+            }
+            let Some(host) = target.host().map(str::to_owned) else {
+                return Ok(text(400, "Proxy request is missing a host."));
+            };
+            let port = target.port_u16().unwrap_or(80);
+            (target.to_string(), host, port)
+        }
     };
-    let port = target.port_u16().unwrap_or(80);
-    let url = target.to_string();
     let body = match Limited::new(request.into_body(), HARD_BODY_LIMIT)
         .collect()
         .await
