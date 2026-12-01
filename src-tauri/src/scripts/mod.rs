@@ -11,6 +11,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod hook;
+pub use hook::run_hook;
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ScriptInput {

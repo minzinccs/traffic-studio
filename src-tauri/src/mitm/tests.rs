@@ -108,6 +108,7 @@ fn forwards_absolute_form_http_and_records_spooled_flow() {
         tls: None,
         bypass: Vec::new(),
         upstream_ca: None,
+        rules: None,
     })
     .unwrap();
     let port = engine.port();
@@ -207,6 +208,7 @@ fn request_bodies_are_forwarded_and_spooled() {
         tls: None,
         bypass: Vec::new(),
         upstream_ca: None,
+        rules: None,
     })
     .unwrap();
     let port = engine.port();
@@ -266,6 +268,7 @@ fn connect_tunnel_round_trips_without_recording_a_flow() {
         tls: None,
         bypass: Vec::new(),
         upstream_ca: None,
+        rules: None,
     })
     .unwrap();
     let port = engine.port();
@@ -304,6 +307,7 @@ fn unsupported_forms_get_explicit_errors_instead_of_hanging() {
         tls: None,
         bypass: Vec::new(),
         upstream_ca: None,
+        rules: None,
     })
     .unwrap();
     let port = engine.port();
@@ -356,6 +360,7 @@ fn port_conflict_is_reported_without_starting_the_engine() {
         tls: None,
         bypass: Vec::new(),
         upstream_ca: None,
+        rules: None,
     })
     .err()
     .expect("port conflict must fail");
@@ -576,6 +581,7 @@ fn intercepted_connect_records_the_decrypted_https_flow() {
         upstream_ca: Some(
             reqwest::Certificate::from_pem(origin.ca_pem.as_bytes()).expect("origin CA parses"),
         ),
+        rules: None,
     })
     .unwrap();
     let port = engine.port();
@@ -658,6 +664,7 @@ fn bypassed_connect_stays_opaque_and_records_nothing() {
         tls: Some(cache),
         bypass: vec!["127.0.0.1".into()],
         upstream_ca: None,
+        rules: None,
     })
     .unwrap();
     let port = engine.port();
@@ -745,6 +752,7 @@ fn non_tls_bytes_on_an_intercepting_connect_reach_the_upstream_verbatim() {
         tls: Some(cache),
         bypass: Vec::new(),
         upstream_ca: None,
+        rules: None,
     })
     .unwrap();
     let port = engine.port();

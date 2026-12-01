@@ -625,11 +625,27 @@ fn rust_engine_captures_http_end_to_end() {
         "{}",
         status.message
     );
-    let rules = runtime
-        .rules(json!([]), 1)
-        .err()
-        .expect("rules must be rejected while the Rust core runs");
-    assert_eq!(rules.code, "unsupported");
+    runtime
+        .rules(
+            json!([{"id":"11111111-1111-4111-8111-111111111111","match":"/mock","action":"mock","status":201,"body":"mocked","enabled":true}]),
+            1,
+        )
+        .expect("rules apply while the Rust core runs");
+    assert!(runtime
+        .status()
+        .unwrap()
+        .message
+        .contains("1 rule(s) run in pipeline order"));
+    assert_eq!(
+        runtime
+            .rules(
+                json!([{"id":"22222222-2222-4222-8222-222222222222","match":"/","action":"breakpoint","enabled":true}]),
+                2,
+            )
+            .unwrap_err()
+            .code,
+        "unsupported"
+    );
     let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
     client
         .set_read_timeout(Some(Duration::from_secs(10)))
@@ -642,19 +658,44 @@ fn rust_engine_captures_http_end_to_end() {
     let mut response = String::new();
     client.read_to_string(&mut response).unwrap();
     assert!(response.ends_with("rust"), "{response}");
+    let mut mocked = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    mocked
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    write!(
+        mocked,
+        "GET http://{address}/mock HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut mocked_response = String::new();
+    mocked.read_to_string(&mut mocked_response).unwrap();
+    assert!(mocked_response.contains("201"), "{mocked_response}");
+    assert!(mocked_response.ends_with("mocked"), "{mocked_response}");
     origin_thread.join().unwrap();
     let mut rows = Vec::new();
     for _ in 0..100 {
         rows = db.query(&workspace.id, "flow", 10, 0).unwrap();
-        if !rows.is_empty() {
+        if rows.len() >= 2 {
             break;
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert_eq!(rows.len(), 1, "expected one Rust-core flow");
-    assert_eq!(rows[0].payload["status"], 200);
-    assert_eq!(rows[0].payload["method"], "GET");
-    assert_eq!(rows[0].payload["url"], format!("http://{address}/rust"));
+    assert_eq!(rows.len(), 2, "expected two Rust-core flows");
+    let forwarded = rows
+        .iter()
+        .find(|row| row.payload["status"] == 200)
+        .unwrap();
+    assert_eq!(forwarded.payload["method"], "GET");
+    assert_eq!(forwarded.payload["url"], format!("http://{address}/rust"));
+    let mocked_flow = rows
+        .iter()
+        .find(|row| row.payload["status"] == 201)
+        .unwrap();
+    assert_eq!(mocked_flow.payload["url"], format!("http://{address}/mock"));
+    assert_eq!(
+        mocked_flow.payload["trace"][0],
+        "11111111-1111-4111-8111-111111111111"
+    );
     let session = db.query(&workspace.id, "session", 1, 0).unwrap();
     assert_eq!(session[0].payload["state"], "recording");
     assert_eq!(session[0].payload["engine"], "rust");
@@ -671,6 +712,162 @@ fn rust_engine_captures_http_end_to_end() {
             .code,
         "not_found"
     );
+}
+
+#[test]
+fn rust_engine_applies_script_rules_end_to_end() {
+    use sha2::{Digest, Sha256};
+
+    let directory = tempfile::tempdir().unwrap();
+    let db = Database::open(directory.path()).unwrap();
+    let workspace = db.create_workspace("Rust script fixture").unwrap();
+    let ca = db.certificate_create().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let origin = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = origin.local_addr().unwrap();
+    let origin_thread = std::thread::spawn(move || {
+        let (mut socket, _) = origin.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        let mut seen = String::new();
+        let mut buffer = [0u8; 4096];
+        while !seen.contains("scripted") {
+            match socket.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(count) => seen.push_str(&String::from_utf8_lossy(&buffer[..count])),
+            }
+        }
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\norigin")
+            .unwrap();
+        seen
+    });
+    let runtime = CaptureRuntime::default();
+    runtime
+        .start(
+            &db,
+            CaptureInput {
+                workspace_id: workspace.id.clone(),
+                name: "Rust script session".into(),
+                port,
+                certificate_id: ca.id,
+                upstream_ca_pem: None,
+                mode: "regular".into(),
+                target: None,
+                ssl_intercept: false,
+                ssl_bypass: Vec::new(),
+                engine: Some("rust".into()),
+            },
+            Arc::new(|_, _, _, _| {}),
+        )
+        .unwrap();
+    let script = "99999999-9999-4999-8999-999999999999";
+    runtime
+        .rules(
+            json!([{
+                "id": script,
+                "enabled": true,
+                "match": "/script",
+                "action": "script",
+                "key": "request",
+                "body": "function onRequest(request) { return {action:'modify', request:{headers: request.headers.concat([{key:'x-script', value:'yes'}]), body:'scripted'}}; }"
+            }]),
+            1,
+        )
+        .expect("script rules apply while the Rust core runs");
+    let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    write!(
+        client,
+        "POST http://{address}/script HTTP/1.1\r\nHost: {address}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut response = String::new();
+    client.read_to_string(&mut response).unwrap();
+    assert!(response.ends_with("origin"), "{response}");
+    let seen = origin_thread.join().unwrap();
+    assert!(
+        seen.to_ascii_lowercase().contains("x-script: yes"),
+        "{seen}"
+    );
+    let mut rows = Vec::new();
+    for _ in 0..100 {
+        rows = db.query(&workspace.id, "flow", 10, 0).unwrap();
+        if !rows.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(rows.len(), 1, "expected one scripted flow");
+    let flow = &rows[0].payload;
+    assert_eq!(flow["method"], "POST");
+    assert_eq!(flow["trace"][0], script);
+    assert_eq!(
+        flow["requestBody"]["sha256"],
+        format!("{:x}", Sha256::digest(b"scripted"))
+    );
+    runtime.stop().unwrap();
+}
+
+#[test]
+fn rust_engine_rejects_breakpoint_rules_before_start() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = Database::open(directory.path()).unwrap();
+    let workspace = db.create_workspace("Rust breakpoint fixture").unwrap();
+    let ca = db.certificate_create().unwrap();
+    let document = uuid::Uuid::new_v4().to_string();
+    let rules = json!([{
+        "id": uuid::Uuid::new_v4().to_string(),
+        "enabled": true,
+        "match": "/",
+        "action": "breakpoint"
+    }]);
+    let saved = db
+        .save(SaveEntity {
+            workspace_id: workspace.id.clone(),
+            id: document.clone(),
+            kind: "rule_set".into(),
+            name: "Breakpoint rules".into(),
+            expected_revision: 0,
+            payload: json!({"documentType":"capture_rules","rules":rules}),
+        })
+        .unwrap();
+    db.set_active_rules(&workspace.id, &document, saved.revision)
+        .unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let runtime = CaptureRuntime::default();
+    let error = runtime
+        .start(
+            &db,
+            CaptureInput {
+                workspace_id: workspace.id.clone(),
+                name: "Breakpoint session".into(),
+                port,
+                certificate_id: ca.id,
+                upstream_ca_pem: None,
+                mode: "regular".into(),
+                target: None,
+                ssl_intercept: false,
+                ssl_bypass: Vec::new(),
+                engine: Some("rust".into()),
+            },
+            Arc::new(|_, _, _, _| {}),
+        )
+        .err()
+        .expect("breakpoint rules must be rejected by the Rust core");
+    assert_eq!(error.code, "unsupported");
+    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
+    assert!(db
+        .query(&workspace.id, "session", 10, 0)
+        .unwrap()
+        .is_empty());
 }
 
 #[test]

@@ -68,6 +68,7 @@ enum Engine {
         engine: crate::mitm::EngineHandle,
         reader: Option<std::thread::JoinHandle<()>>,
         intercept: bool,
+        rules: Arc<crate::mitm::RuleStore>,
     },
 }
 impl Engine {
@@ -77,17 +78,28 @@ impl Engine {
             Engine::Rust { engine, .. } => Ok(engine.healthy()),
         }
     }
-    fn message(&self) -> &'static str {
+    fn message(&self) -> String {
         match self {
             Engine::Sidecar { .. } => {
-                "Native mitmproxy listener on 127.0.0.1. Windows proxy is unchanged."
+                "Native mitmproxy listener on 127.0.0.1. Windows proxy is unchanged.".into()
             }
             Engine::Rust {
-                intercept: true, ..
-            } => RUST_INTERCEPT_MESSAGE,
-            Engine::Rust {
-                intercept: false, ..
-            } => RUST_STATUS_MESSAGE,
+                intercept, rules, ..
+            } => {
+                let base = if *intercept {
+                    RUST_INTERCEPT_MESSAGE
+                } else {
+                    RUST_STATUS_MESSAGE
+                };
+                let count = rules.rule_count();
+                if count == 0 {
+                    base.into()
+                } else {
+                    format!(
+                        "{base} {count} rule(s) run in pipeline order (host-filter, hosts, block, rewrite, map, throttle, script)."
+                    )
+                }
+            }
         }
     }
     fn reader(&mut self) -> Option<std::thread::JoinHandle<()>> {
@@ -300,22 +312,9 @@ impl CaptureRuntime {
             let connection = db.lock()?;
             Database::require_workspace(&connection, &input.workspace_id)?;
         }
-        let initial_rules = if let Some(active) = db.active_rules(&input.workspace_id)? {
-            let record = db.get(&input.workspace_id, &active.id)?;
-            if record.kind != "rule_set" || record.revision != active.revision {
-                return Err(ApiError::new(
-                    "conflict",
-                    "Active rule set changed. Re-apply it before starting capture.",
-                ));
-            }
-            let rules: Vec<crate::rules::Rule> =
-                serde_json::from_value(record.payload["rules"].clone())?;
-            crate::rules::validate(&rules)?;
-            crate::rules::reject_listener_recursion(&rules, input.port)?;
-            serde_json::to_value(rules)?
-        } else {
-            json!([])
-        };
+        let rules = active_rules(db, &input.workspace_id, input.port)?;
+        crate::rules::validate_for_engine(&rules, false)?;
+        let initial_rules = serde_json::to_value(rules)?;
         let runtime_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
@@ -518,7 +517,7 @@ impl CaptureRuntime {
         drop(guard);
         self.status()
     }
-    /// Rust core: optional TLS interception using the stored CA. No rule pipeline.
+    /// Rust core: ordered rule pipeline plus optional TLS interception using the stored CA.
     fn start_rust(
         &self,
         db: &Database,
@@ -591,6 +590,13 @@ impl CaptureRuntime {
             None => None,
         };
         let intercept = input.ssl_intercept;
+        // Compile before the listener exists so a rejected rule set leaves no
+        // session, spool directory or bound port behind.
+        let rules = crate::mitm::RuleStore::new(crate::mitm::Pipeline::compile(active_rules(
+            db,
+            &input.workspace_id,
+            input.port,
+        )?)?);
         let session = uuid::Uuid::new_v4().to_string();
         let spool = db.root.join("capture-spool").join(&session);
         std::fs::create_dir_all(&spool)?;
@@ -602,6 +608,7 @@ impl CaptureRuntime {
             tls,
             bypass,
             upstream_ca,
+            rules: Some(rules.clone()),
         })?;
         let port = handle.port();
         let owner = input.workspace_id.clone();
@@ -650,6 +657,7 @@ impl CaptureRuntime {
                 engine: handle,
                 reader: Some(reader),
                 intercept,
+                rules,
             },
             workspace: owner.clone(),
             session: session.clone(),
@@ -688,46 +696,88 @@ impl CaptureRuntime {
                 "Start capture before sending control commands.",
             )
         })?;
-        let (child, token, acks) = match &mut run.engine {
+        let port = run.port;
+        match &mut run.engine {
+            Engine::Rust { rules, .. } => match command.get("command").and_then(Value::as_str) {
+                Some("rules") => {
+                    let list: Vec<crate::rules::Rule> = serde_json::from_value(
+                        command.get("rules").cloned().unwrap_or_else(|| json!([])),
+                    )
+                    .map_err(|_| ApiError::new("validation", "Invalid rule document."))?;
+                    crate::rules::validate(&list)?;
+                    crate::rules::reject_listener_recursion(&list, port)?;
+                    rules.replace(crate::mitm::Pipeline::compile(list)?)?;
+                    Ok(())
+                }
+                Some("decision") => Err(ApiError::new(
+                    "unsupported",
+                    "The Rust capture core has no breakpoint support. Remove breakpoint rules before starting capture.",
+                )),
+                Some(_) => Err(ApiError::new(
+                    "validation",
+                    "Unsupported capture command.",
+                )),
+                None => Err(ApiError::new(
+                    "validation",
+                    "Capture control command is missing.",
+                )),
+            },
             Engine::Sidecar {
                 child, token, acks, ..
-            } => (child, token, acks),
-            Engine::Rust { .. } => {
-                return Err(ApiError::new(
-                    "unsupported",
-                    "The Rust capture core v0 does not accept control commands. Rules and breakpoints require the sidecar engine.",
-                ))
+            } => {
+                if command.get("command").and_then(Value::as_str) == Some("rules") {
+                    let list: Vec<crate::rules::Rule> =
+                        serde_json::from_value(command["rules"].clone())?;
+                    crate::rules::validate_for_engine(&list, false)?;
+                }
+                let id = uuid::Uuid::new_v4().to_string();
+                command["operationId"] = json!(id);
+                command["token"] = json!(token);
+                let (tx, rx) = std::sync::mpsc::channel();
+                acks.lock()
+                    .map_err(|_| ApiError::new("runtime", "Control worker unavailable."))?
+                    .insert(id.clone(), tx);
+                let result = writeln!(
+                    child
+                        .stdin
+                        .as_mut()
+                        .ok_or_else(|| ApiError::new("runtime", "Capture control pipe closed"))?,
+                    "{}",
+                    command
+                )
+                .map_err(ApiError::from)
+                .and_then(|_| match rx.recv_timeout(Duration::from_secs(5)) {
+                    Ok(true) => Ok(()),
+                    Ok(false) => Err(ApiError::new("conflict", "Capture operation expired.")),
+                    Err(_) => Err(ApiError::new(
+                        "timeout",
+                        "Engine did not acknowledge the command; state is uncertain.",
+                    )),
+                });
+                acks.lock()
+                    .map_err(|_| ApiError::new("runtime", "Control worker unavailable."))?
+                    .remove(&id);
+                result
             }
-        };
-        let id = uuid::Uuid::new_v4().to_string();
-        command["operationId"] = json!(id);
-        command["token"] = json!(token);
-        let (tx, rx) = std::sync::mpsc::channel();
-        acks.lock()
-            .map_err(|_| ApiError::new("runtime", "Control worker unavailable."))?
-            .insert(id.clone(), tx);
-        let result = writeln!(
-            child
-                .stdin
-                .as_mut()
-                .ok_or_else(|| ApiError::new("runtime", "Capture control pipe closed"))?,
-            "{}",
-            command
-        )
-        .map_err(ApiError::from)
-        .and_then(|_| match rx.recv_timeout(Duration::from_secs(5)) {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(ApiError::new("conflict", "Capture operation expired.")),
-            Err(_) => Err(ApiError::new(
-                "timeout",
-                "Engine did not acknowledge the command; state is uncertain.",
-            )),
-        });
-        acks.lock()
-            .map_err(|_| ApiError::new("runtime", "Control worker unavailable."))?
-            .remove(&id);
-        result
+        }
     }
+}
+/// Load the applied rule set, requiring the binding to match the entity revision.
+fn active_rules(db: &Database, workspace: &str, port: u16) -> ApiResult<Vec<crate::rules::Rule>> {
+    let Some(active) = db.active_rules(workspace)? else {
+        return Ok(Vec::new());
+    };
+    let record = db.get(workspace, &active.id)?;
+    if record.kind != "rule_set" || record.revision != active.revision {
+        return Err(ApiError::new(
+            "conflict",
+            "Active rule set changed. Re-apply it before starting capture.",
+        ));
+    }
+    let rules: Vec<crate::rules::Rule> = serde_json::from_value(record.payload["rules"].clone())?;
+    crate::rules::validate(&rules)?;
+    crate::rules::reject_listener_recursion(&rules, port)?;
+    Ok(rules)
 }
 fn config_python_path(root: &Path) -> ApiResult<String> {
     let config: RuntimeConfig =

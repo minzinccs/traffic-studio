@@ -43,13 +43,19 @@ use tokio::{
 mod bypass;
 mod ca;
 mod hello;
+mod hook;
+mod pipeline;
 #[cfg(test)]
 mod tests;
 mod tls;
 
-// Crate-facing surface for `crate::capture`, which builds the cache outside these
-// modules.
+// Crate-facing surface for `crate::capture`, which builds the cache and rule
+// store outside these modules.
 pub(crate) use ca::MitmCa;
+pub(crate) use hook::{HookHeader, HookRequest, HookResponse};
+pub(crate) use pipeline::{
+    Pipeline, RequestOutcome, ResponseOutcome, RuleStore, SyntheticResponse,
+};
 pub(crate) use tls::{CertCache, DEFAULT_CAPACITY, DEFAULT_TTL};
 
 /// Body limit shared with the sidecar's `body_size_limit=64m` setting.
@@ -78,6 +84,8 @@ pub struct MitmConfig {
     pub bypass: Vec<String>,
     /// Extra root trusted for upstream origins (self-signed test CAs only).
     pub upstream_ca: Option<reqwest::Certificate>,
+    /// Ordered rule pipeline. `None` keeps the proxy rule-free (tests, v0 paths).
+    pub rules: Option<Arc<pipeline::RuleStore>>,
 }
 /// Synchronous facade so Tauri commands can start the async core from a worker thread.
 pub struct MitmEngine;
@@ -170,6 +178,8 @@ struct State {
     tls: Option<Arc<CertCache>>,
     /// Hosts that always stay opaque tunnels, even when interception is on.
     bypass: Vec<String>,
+    /// Stage-ordered rules, atomically replaced when a revision is applied.
+    rules: Arc<pipeline::RuleStore>,
     dropped: AtomicU64,
 }
 fn run(
@@ -203,6 +213,7 @@ fn run(
             events: config.events,
             tls: config.tls,
             bypass: config.bypass,
+            rules: config.rules.unwrap_or_else(pipeline::RuleStore::empty),
             dropped: AtomicU64::new(0),
         });
         let mut connections = tokio::task::JoinSet::new();
@@ -550,7 +561,7 @@ fn text(status: u16, message: &str) -> Response<Full<Bytes>> {
         .body(Full::new(Bytes::from(message.to_string())))
         .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())))
 }
-/// Forward one proxied request with reqwest and record the resulting flow.
+/// Forward one proxied request through the rule pipeline and record the flow.
 ///
 /// `https` is set for a request decrypted from an intercepted CONNECT tunnel: the
 /// target must then be origin-form and the effective URL is
@@ -564,11 +575,10 @@ async fn proxy_http(
 ) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
     let started = Instant::now();
     let started_at = now();
-    let method = request.method().clone();
     let version = format!("{:?}", request.version());
-    let request_headers = header_items(request.headers());
-    let header_map = request.headers().clone();
-    let (url, host, port) = match &https {
+    let method = request.method().clone();
+    let original_headers = header_pairs(request.headers());
+    let (url, mut host, mut port) = match &https {
         Some(https) => {
             let uri = request.uri();
             if uri.scheme().is_some() || uri.authority().is_some() || !uri.path().starts_with('/') {
@@ -611,95 +621,243 @@ async fn proxy_http(
             ))
         }
     };
-    let request_body = spool_body(&state.spool, &body, MAX_BODY).ok().flatten();
-    let mut outbound = state.client.request(method.clone(), url.as_str());
-    for (name, value) in header_map.iter() {
-        if is_request_hop(name.as_str()) {
-            continue;
+    let mut outgoing = HookRequest::from_parts(method.as_str(), &url, original_headers, &body);
+    let pipeline = state.rules.snapshot();
+    let mut trace = Vec::new();
+    let mut synthetic = match pipeline
+        .apply_request(&state.client, &mut outgoing, &mut trace)
+        .await
+    {
+        RequestOutcome::Forward => None,
+        RequestOutcome::Respond(response) => Some(response),
+        RequestOutcome::Drop => {
+            publish(
+                &state,
+                flow_event(
+                    &state,
+                    started_at,
+                    started,
+                    &outgoing.url,
+                    &outgoing.method,
+                    &version,
+                    None,
+                    &outgoing.headers,
+                    &[],
+                    spool_body(&state.spool, &outgoing.body_bytes(), MAX_BODY)
+                        .ok()
+                        .flatten(),
+                    None,
+                    Some("Request dropped by rule"),
+                    peer,
+                    (&host, port),
+                    trace,
+                ),
+            );
+            return Ok(text(502, "Request dropped by capture rule."));
         }
-        outbound = outbound.header(name.as_str(), value.as_bytes());
+    };
+    if let Some(target) = server_of(&outgoing.url) {
+        host = target.0;
+        port = target.1;
     }
-    let response = match outbound.body(body).send().await {
-        Ok(response) => response,
-        Err(_) => {
-            let event = flow_event(
+    sync_host_header(&mut outgoing);
+    if synthetic.is_none() {
+        let Ok(method) = reqwest::Method::from_bytes(outgoing.method.as_bytes()) else {
+            publish(
                 &state,
-                started_at,
-                started,
-                &url,
-                method.as_str(),
-                &version,
-                None,
-                request_headers,
-                Vec::new(),
-                request_body,
-                None,
-                Some("Upstream transport failed"),
-                peer,
-                (&host, port),
+                flow_event(
+                    &state,
+                    started_at,
+                    started,
+                    &outgoing.url,
+                    &outgoing.method,
+                    &version,
+                    None,
+                    &outgoing.headers,
+                    &[],
+                    None,
+                    None,
+                    Some("Rule produced an invalid request"),
+                    peer,
+                    (&host, port),
+                    trace,
+                ),
             );
-            publish(&state, event);
-            return Ok(text(502, "Upstream transport failed."));
-        }
-    };
-    let status = response.status().as_u16();
-    let response_header_map = response.headers().clone();
-    let response_headers = header_items(&response_header_map);
-    let (body_bytes, response_body) = match read_response_body(response).await {
-        Ok(bytes) => {
-            let spooled = spool_body(&state.spool, &bytes, MAX_BODY).ok().flatten();
-            (bytes, spooled)
-        }
-        Err(()) => {
-            let event = flow_event(
+            return Ok(text(502, "Rule produced an invalid request."));
+        };
+        let Ok(url) = reqwest::Url::parse(&outgoing.url) else {
+            publish(
                 &state,
-                started_at,
-                started,
-                &url,
-                method.as_str(),
-                &version,
-                None,
-                request_headers,
-                response_headers,
-                request_body,
-                None,
-                Some("Upstream response exceeded the forwarding limit"),
-                peer,
-                (&host, port),
+                flow_event(
+                    &state,
+                    started_at,
+                    started,
+                    &outgoing.url,
+                    &outgoing.method,
+                    &version,
+                    None,
+                    &outgoing.headers,
+                    &[],
+                    None,
+                    None,
+                    Some("Rule produced an invalid request"),
+                    peer,
+                    (&host, port),
+                    trace,
+                ),
             );
-            publish(&state, event);
-            return Ok(text(
-                502,
-                "Upstream response exceeded the Rust capture core v0 forwarding limit.",
-            ));
+            return Ok(text(502, "Rule produced an invalid request."));
+        };
+        let mut outbound = state.client.request(method, url);
+        for header in &outgoing.headers {
+            if is_request_hop(&header.key) {
+                continue;
+            }
+            outbound = outbound.header(&header.key, &header.value);
         }
+        let response = match outbound.body(outgoing.body_bytes()).send().await {
+            Ok(response) => response,
+            Err(_) => {
+                publish(
+                    &state,
+                    flow_event(
+                        &state,
+                        started_at,
+                        started,
+                        &outgoing.url,
+                        &outgoing.method,
+                        &version,
+                        None,
+                        &outgoing.headers,
+                        &[],
+                        spool_body(&state.spool, &outgoing.body_bytes(), MAX_BODY)
+                            .ok()
+                            .flatten(),
+                        None,
+                        Some("Upstream transport failed"),
+                        peer,
+                        (&host, port),
+                        trace,
+                    ),
+                );
+                return Ok(text(502, "Upstream transport failed."));
+            }
+        };
+        let status = response.status().as_u16();
+        let response_headers = header_pairs(response.headers());
+        let response_body = match read_response_body(response).await {
+            Ok(bytes) => bytes,
+            Err(()) => {
+                publish(
+                    &state,
+                    flow_event(
+                        &state,
+                        started_at,
+                        started,
+                        &outgoing.url,
+                        &outgoing.method,
+                        &version,
+                        None,
+                        &outgoing.headers,
+                        &response_headers,
+                        spool_body(&state.spool, &outgoing.body_bytes(), MAX_BODY)
+                            .ok()
+                            .flatten(),
+                        None,
+                        Some("Upstream response exceeded the forwarding limit"),
+                        peer,
+                        (&host, port),
+                        trace,
+                    ),
+                );
+                return Ok(text(
+                    502,
+                    "Upstream response exceeded the Rust capture core v0 forwarding limit.",
+                ));
+            }
+        };
+        synthetic = Some(SyntheticResponse {
+            status,
+            headers: response_headers,
+            body: response_body.to_vec(),
+        });
+    }
+    let mut response_parts = match synthetic {
+        Some(response) => {
+            HookResponse::from_parts(response.status, response.headers, &response.body)
+        }
+        None => unreachable!("the forwarding branch always yields a response"),
     };
-    let event = flow_event(
+    let (status, response_headers, response_body) =
+        match pipeline.apply_response(&outgoing, &mut response_parts, &mut trace) {
+            ResponseOutcome::Continue => {
+                let body = response_parts.body_bytes();
+                (response_parts.status, response_parts.headers, body)
+            }
+            ResponseOutcome::Respond(response) => {
+                (response.status, response.headers, response.body)
+            }
+            ResponseOutcome::Drop => {
+                publish(
+                    &state,
+                    flow_event(
+                        &state,
+                        started_at,
+                        started,
+                        &outgoing.url,
+                        &outgoing.method,
+                        &version,
+                        Some(response_parts.status),
+                        &outgoing.headers,
+                        &response_parts.headers,
+                        spool_body(&state.spool, &outgoing.body_bytes(), MAX_BODY)
+                            .ok()
+                            .flatten(),
+                        None,
+                        Some("Response dropped by rule"),
+                        peer,
+                        (&host, port),
+                        trace,
+                    ),
+                );
+                return Ok(text(502, "Response dropped by capture rule."));
+            }
+        };
+    let request_body = spool_body(&state.spool, &outgoing.body_bytes(), MAX_BODY)
+        .ok()
+        .flatten();
+    let response_body_ref = spool_body(&state.spool, &response_body, MAX_BODY)
+        .ok()
+        .flatten();
+    publish(
         &state,
-        started_at,
-        started,
-        &url,
-        method.as_str(),
-        &version,
-        Some(status),
-        request_headers,
-        response_headers,
-        request_body,
-        response_body,
-        None,
-        peer,
-        (&host, port),
+        flow_event(
+            &state,
+            started_at,
+            started,
+            &outgoing.url,
+            &outgoing.method,
+            &version,
+            Some(status),
+            &outgoing.headers,
+            &response_headers,
+            request_body,
+            response_body_ref,
+            None,
+            peer,
+            (&host, port),
+            trace,
+        ),
     );
-    publish(&state, event);
     let mut builder = Response::builder().status(status);
-    for (name, value) in response_header_map.iter() {
-        if is_response_hop(name.as_str()) {
+    for header in &response_headers {
+        if is_response_hop(&header.key) {
             continue;
         }
-        builder = builder.header(name.as_str(), value.as_bytes());
+        builder = builder.header(&header.key, &header.value);
     }
     Ok(builder
-        .body(Full::new(body_bytes))
+        .body(Full::new(Bytes::from(response_body)))
         .unwrap_or_else(|_| text(502, "Upstream response could not be relayed.")))
 }
 #[allow(clippy::too_many_arguments)]
@@ -711,13 +869,14 @@ fn flow_event(
     method: &str,
     protocol: &str,
     status: Option<u16>,
-    request_headers: Vec<Value>,
-    response_headers: Vec<Value>,
+    request_headers: &[HookHeader],
+    response_headers: &[HookHeader],
     request_body: Option<Value>,
     response_body: Option<Value>,
     error: Option<&str>,
     peer: SocketAddr,
     server: (&str, u16),
+    trace: Vec<String>,
 ) -> Value {
     let mut event = json!({
         "type": "flow",
@@ -728,10 +887,10 @@ fn flow_event(
         "status": status,
         "startedAt": started_at,
         "durationMs": started.elapsed().as_millis() as i64,
-        "requestHeaders": request_headers,
-        "responseHeaders": response_headers,
+        "requestHeaders": header_values(request_headers),
+        "responseHeaders": header_values(response_headers),
         "error": error,
-        "trace": [],
+        "trace": trace,
         "clientAddress": [peer.ip().to_string(), peer.port()],
         "serverAddress": [server.0, server.1],
         "droppedEvents": state.dropped.load(Ordering::Relaxed),
@@ -761,16 +920,44 @@ async fn read_response_body(response: reqwest::Response) -> Result<Bytes, ()> {
     }
     Ok(Bytes::from(collected))
 }
-fn header_items(headers: &HeaderMap) -> Vec<Value> {
+fn header_pairs(headers: &HeaderMap) -> Vec<HookHeader> {
     headers
         .iter()
-        .map(|(name, value)| {
-            json!({
-                "key": name.as_str(),
-                "value": String::from_utf8_lossy(value.as_bytes()),
-            })
+        .map(|(name, value)| HookHeader {
+            key: name.as_str().to_string(),
+            value: String::from_utf8_lossy(value.as_bytes()).to_string(),
         })
         .collect()
+}
+fn header_values(headers: &[HookHeader]) -> Vec<Value> {
+    headers
+        .iter()
+        .map(|header| json!({ "key": header.key, "value": header.value }))
+        .collect()
+}
+fn server_of(url: &str) -> Option<(String, u16)> {
+    let url = reqwest::Url::parse(url).ok()?;
+    Some((url.host_str()?.to_string(), url.port_or_known_default()?))
+}
+/// Keep the recorded `host` header consistent with a rule-mapped URL.
+fn sync_host_header(request: &mut HookRequest) {
+    let Ok(url) = reqwest::Url::parse(&request.url) else {
+        return;
+    };
+    let Some(host) = url.host_str() else {
+        return;
+    };
+    let value = match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    };
+    request
+        .headers
+        .retain(|header| !header.key.eq_ignore_ascii_case("host"));
+    request.headers.push(HookHeader {
+        key: "host".into(),
+        value,
+    });
 }
 fn is_request_hop(name: &str) -> bool {
     matches!(
@@ -790,7 +977,8 @@ fn is_request_hop(name: &str) -> bool {
 fn is_response_hop(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
-        "connection"
+        "content-length"
+            | "connection"
             | "proxy-connection"
             | "keep-alive"
             | "transfer-encoding"
