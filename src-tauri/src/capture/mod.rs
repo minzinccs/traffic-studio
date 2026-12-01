@@ -542,6 +542,10 @@ impl CaptureRuntime {
             port: input.port,
             spool: spool.clone(),
             events,
+            // TLS interception is wired here once CONNECT termination lands.
+            tls: None,
+            bypass: Vec::new(),
+            upstream_ca: None,
         })?;
         let port = handle.port();
         let owner = input.workspace_id.clone();

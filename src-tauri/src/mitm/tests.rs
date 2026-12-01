@@ -97,6 +97,9 @@ fn forwards_absolute_form_http_and_records_spooled_flow() {
         port: 0,
         spool: spool.clone(),
         events,
+        tls: None,
+        bypass: Vec::new(),
+        upstream_ca: None,
     })
     .unwrap();
     let port = engine.port();
@@ -193,6 +196,9 @@ fn request_bodies_are_forwarded_and_spooled() {
         port: 0,
         spool: spool.clone(),
         events,
+        tls: None,
+        bypass: Vec::new(),
+        upstream_ca: None,
     })
     .unwrap();
     let port = engine.port();
@@ -249,6 +255,9 @@ fn connect_tunnel_round_trips_without_recording_a_flow() {
         port: 0,
         spool: spool.clone(),
         events,
+        tls: None,
+        bypass: Vec::new(),
+        upstream_ca: None,
     })
     .unwrap();
     let port = engine.port();
@@ -284,6 +293,9 @@ fn unsupported_forms_get_explicit_errors_instead_of_hanging() {
         port: 0,
         spool,
         events,
+        tls: None,
+        bypass: Vec::new(),
+        upstream_ca: None,
     })
     .unwrap();
     let port = engine.port();
@@ -333,6 +345,9 @@ fn port_conflict_is_reported_without_starting_the_engine() {
         port,
         spool,
         events,
+        tls: None,
+        bypass: Vec::new(),
+        upstream_ca: None,
     })
     .err()
     .expect("port conflict must fail");

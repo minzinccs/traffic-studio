@@ -52,6 +52,13 @@ pub struct MitmConfig {
     pub port: u16,
     pub spool: PathBuf,
     pub events: SyncSender<Value>,
+    /// Per-host leaf certificate cache. `Some` terminates CONNECT with TLS so the
+    /// decrypted HTTP/1.1 exchange can be recorded; `None` keeps every tunnel opaque.
+    pub tls: Option<Arc<tls::CertCache>>,
+    /// Host patterns that always stay opaque tunnels, even with TLS interception on.
+    pub bypass: Vec<String>,
+    /// Extra root trusted for upstream origins (self-signed test CAs only).
+    pub upstream_ca: Option<reqwest::Certificate>,
 }
 /// Synchronous facade so Tauri commands can start the async core from a worker thread.
 pub struct MitmEngine;
@@ -158,11 +165,13 @@ fn run(
         let Ok(listener) = TcpListener::from_std(listener) else {
             return;
         };
-        let Ok(client) = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-        else {
+            .redirect(reqwest::redirect::Policy::none());
+        if let Some(ca) = config.upstream_ca {
+            builder = builder.add_root_certificate(ca);
+        }
+        let Ok(client) = builder.build() else {
             return;
         };
         let state = Arc::new(State {
