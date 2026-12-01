@@ -48,10 +48,8 @@ mod tests;
 mod tls;
 
 // Crate-facing surface for `crate::capture`, which builds the cache outside these
-// modules. Until that wiring lands the re-exports have no in-crate caller.
-#[allow(unused_imports)]
+// modules.
 pub(crate) use ca::MitmCa;
-#[allow(unused_imports)]
 pub(crate) use tls::{CertCache, DEFAULT_CAPACITY, DEFAULT_TTL};
 
 /// Body limit shared with the sidecar's `body_size_limit=64m` setting.
@@ -389,43 +387,37 @@ async fn tunnel(state: Arc<State>, socket: TcpStream, peer: SocketAddr, head: Ve
         .await;
         return;
     };
-    let upstream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((host, port))).await;
-    let upstream = match upstream {
-        Ok(Ok(stream)) => stream,
-        _ => {
-            reply(socket, 502, "Upstream CONNECT failed.").await;
-            return;
-        }
-    };
     let mut socket = socket;
-    if socket
-        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-        .await
-        .is_err()
-    {
-        return;
-    }
     // Bytes pipelined behind the CONNECT head are already part of the tunnel.
     let early = head[end..].to_vec();
     let Some(cache) = state.tls.clone() else {
-        return opaque_tunnel(socket, upstream, &early).await;
+        // Without interception the upstream is checked before the client is told the
+        // tunnel is up, so unreachable targets fail with a 502 exactly like v0.
+        let Some(upstream) = dial(&host, port).await else {
+            reply(socket, 502, "Upstream CONNECT failed.").await;
+            return;
+        };
+        if acknowledge(&mut socket).await {
+            opaque_tunnel(socket, upstream, &early).await;
+        }
+        return;
     };
+    if !acknowledge(&mut socket).await {
+        return;
+    }
     let (client_hello, buffered) = read_client_hello(&mut socket, early).await;
     let Some(client_hello) = client_hello else {
-        return opaque_tunnel(socket, upstream, &buffered).await;
+        return fallback_tunnel(socket, &host, port, &buffered).await;
     };
     // IP literals carry no SNI, so the CONNECT authority is the certificate name.
     let name = client_hello.sni.unwrap_or_else(|| host.to_string());
     if bypass::is_bypassed(&name, &state.bypass) {
-        return opaque_tunnel(socket, upstream, &buffered).await;
+        return fallback_tunnel(socket, &host, port, &buffered).await;
     }
     let Ok(config) = cache.server_config(&name) else {
         // A host that cannot be minted is tunnelled, never invented into a flow.
-        return opaque_tunnel(socket, upstream, &buffered).await;
+        return fallback_tunnel(socket, &host, port, &buffered).await;
     };
-    // Interception owns the connection from here, so the dialled upstream is dead
-    // weight; dropping it also tells the origin not to wait for a handshake.
-    drop(upstream);
     let https = Arc::new(HttpsTarget {
         url_prefix: format!("https://{}", target),
         host: host.to_string(),
@@ -442,6 +434,31 @@ async fn tunnel(state: Arc<State>, socket: TcpStream, peer: SocketAddr, head: Ve
     let _ = hyper::server::conn::http1::Builder::new()
         .serve_connection(TokioIo::new(tls), service)
         .await;
+}
+
+/// Dial the CONNECT authority with the upstream timeout.
+async fn dial(host: &str, port: u16) -> Option<TcpStream> {
+    match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((host, port))).await {
+        Ok(Ok(stream)) => Some(stream),
+        _ => None,
+    }
+}
+
+/// Acknowledge the tunnel; a closed socket is the only signal left after a 502-less start.
+async fn acknowledge(socket: &mut TcpStream) -> bool {
+    socket
+        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        .await
+        .is_ok()
+}
+
+/// Interception was considered and declined after the acknowledgement: dial now and
+/// keep the connection byte-for-byte opaque.
+async fn fallback_tunnel(socket: TcpStream, host: &str, port: u16, replay: &[u8]) {
+    let Some(upstream) = dial(host, port).await else {
+        return;
+    };
+    opaque_tunnel(socket, upstream, replay).await;
 }
 
 /// Read from `socket` until a complete ClientHello is buffered.
