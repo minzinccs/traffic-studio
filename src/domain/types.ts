@@ -4,7 +4,7 @@ export type Tab = {
   id: number;
   label: string;
   view: 'traffic' | 'api';
-  node?: { id: string; name: string; kind: 'request' | 'setup' | 'profile' };
+  node?: { id: string; name: string; kind: 'request' | 'setup' | 'profile' | 'collection' };
   dirty?: boolean;
   pinned?: boolean;
   loading?: boolean;
