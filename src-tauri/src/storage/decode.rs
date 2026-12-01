@@ -42,28 +42,7 @@ impl Database {
         if input.len() != size as usize || format!("{:x}", Sha256::digest(&input)) != hash {
             return Err(ApiError::new("storage", "Body checksum failed."));
         }
-        let reader: Box<dyn Read> = match encoding.trim().to_lowercase().as_str() {
-            "" | "identity" => Box::new(std::io::Cursor::new(input)),
-            "gzip" => Box::new(flate2::read::MultiGzDecoder::new(std::io::Cursor::new(
-                input,
-            ))),
-            "deflate" => Box::new(flate2::read::ZlibDecoder::new(std::io::Cursor::new(input))),
-            "br" => Box::new(brotli::Decompressor::new(std::io::Cursor::new(input), 4096)),
-            _ => {
-                return Err(ApiError::new(
-                    "unsupported",
-                    "Unsupported or stacked Content-Encoding.",
-                ))
-            }
-        };
-        let mut decoded = Vec::new();
-        reader
-            .take(8 * 1024 * 1024 + 1)
-            .read_to_end(&mut decoded)
-            .map_err(|_| ApiError::new("validation", "Compressed body is malformed."))?;
-        if decoded.len() > 8 * 1024 * 1024 {
-            return Err(ApiError::new("quota", "Decoded body exceeds 8 MiB."));
-        }
+        let decoded = decompress(&encoding, input)?;
         let fields = if protobuf {
             if decoded.len() > 256 * 1024 {
                 return Err(ApiError::new(
@@ -84,6 +63,40 @@ impl Database {
         })
     }
 }
+/// Decode one `Content-Encoding` with an 8 MiB ceiling.
+///
+/// Stacked encodings are rejected instead of guessed: the caller passes exactly
+/// one token from the response headers.
+fn decompress(encoding: &str, input: Vec<u8>) -> ApiResult<Vec<u8>> {
+    let reader: Box<dyn Read> = match encoding.trim().to_lowercase().as_str() {
+        "" | "identity" => Box::new(std::io::Cursor::new(input)),
+        "gzip" => Box::new(flate2::read::MultiGzDecoder::new(std::io::Cursor::new(
+            input,
+        ))),
+        "deflate" => Box::new(flate2::read::ZlibDecoder::new(std::io::Cursor::new(input))),
+        "br" => Box::new(brotli::Decompressor::new(std::io::Cursor::new(input), 4096)),
+        "zstd" => Box::new(
+            zstd::stream::read::Decoder::new(std::io::Cursor::new(input))
+                .map_err(|_| ApiError::new("validation", "Compressed body is malformed."))?,
+        ),
+        _ => {
+            return Err(ApiError::new(
+                "unsupported",
+                "Unsupported or stacked Content-Encoding.",
+            ))
+        }
+    };
+    let mut decoded = Vec::new();
+    reader
+        .take(8 * 1024 * 1024 + 1)
+        .read_to_end(&mut decoded)
+        .map_err(|_| ApiError::new("validation", "Compressed body is malformed."))?;
+    if decoded.len() > 8 * 1024 * 1024 {
+        return Err(ApiError::new("quota", "Decoded body exceeds 8 MiB."));
+    }
+    Ok(decoded)
+}
+
 fn varint(bytes: &[u8], position: &mut usize) -> ApiResult<u64> {
     let mut value = 0u64;
     for index in 0..10 {
@@ -156,6 +169,43 @@ fn wire_fields(bytes: &[u8]) -> ApiResult<serde_json::Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compression_codecs_round_trip() {
+        let plain =
+            b"traffic studio compressed body fixture; repeated words words words".repeat(16);
+        let gzip = {
+            use std::io::Write;
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(&plain).unwrap();
+            encoder.finish().unwrap()
+        };
+        let zstd = zstd::stream::encode_all(&plain[..], 3).unwrap();
+        let br = {
+            use std::io::Write;
+            let mut encoder = brotli::CompressorWriter::new(Vec::new(), 4096, 5, 22);
+            encoder.write_all(&plain).unwrap();
+            encoder.into_inner()
+        };
+        for (encoding, bytes) in [("gzip", gzip), ("zstd", zstd), ("br", br)] {
+            assert_eq!(
+                decompress(encoding, bytes).unwrap(),
+                plain,
+                "{encoding} round trip"
+            );
+        }
+        assert_eq!(decompress("identity", plain.clone()).unwrap(), plain);
+        assert_eq!(
+            decompress("zstd, gzip", plain).unwrap_err().code,
+            "unsupported"
+        );
+        assert_eq!(
+            decompress("zstd", b"not zstd".to_vec()).unwrap_err().code,
+            "validation"
+        );
+    }
+
     #[test]
     fn malformed_wire_rejected() {
         assert!(wire_fields(&[0x80]).is_err());

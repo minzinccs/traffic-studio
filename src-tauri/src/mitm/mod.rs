@@ -823,10 +823,26 @@ async fn proxy_http(
                 return Ok(text(502, "Response dropped by capture rule."));
             }
         };
-    let request_body = spool_body(&state.spool, &outgoing.body_bytes(), MAX_BODY)
+    // Rule-based AES decryption applies to the *recorded* copy only: the bytes
+    // relayed to the client stay untouched. Failures fail open with a
+    // `<id>:decrypt-error` trace entry. Without decrypt rules the body is not
+    // copied again.
+    let (recorded_request_body, recorded_response_body) = if pipeline.has_decryptors() {
+        let recorded_response =
+            HookResponse::from_parts(status, response_headers.clone(), &response_body);
+        let decrypted =
+            pipeline.decrypt_for_record(&outgoing, Some(&recorded_response), &mut trace);
+        (
+            decrypted.request.unwrap_or_else(|| outgoing.body_bytes()),
+            decrypted.response.unwrap_or_else(|| response_body.clone()),
+        )
+    } else {
+        (outgoing.body_bytes(), response_body.clone())
+    };
+    let request_body = spool_body(&state.spool, &recorded_request_body, MAX_BODY)
         .ok()
         .flatten();
-    let response_body_ref = spool_body(&state.spool, &response_body, MAX_BODY)
+    let response_body_ref = spool_body(&state.spool, &recorded_response_body, MAX_BODY)
         .ok()
         .flatten();
     publish(

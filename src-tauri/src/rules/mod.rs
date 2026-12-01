@@ -8,7 +8,7 @@ pub(crate) const WASM_BODY_LIMIT: usize = 720 * 1024;
 /// Decoded WASM module ceiling.
 pub(crate) const WASM_MODULE_LIMIT: usize = 512 * 1024;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Rule {
     pub(crate) id: String,
@@ -82,6 +82,7 @@ pub fn validate(rules: &[Rule]) -> ApiResult<()> {
             "host-filter",
             "hosts",
             "script",
+            "decrypt",
         ]
         .contains(&rule.action.as_str())
         {
@@ -209,14 +210,32 @@ pub fn validate(rules: &[Rule]) -> ApiResult<()> {
                 "Only script rules use an adapter.",
             ));
         }
+        if rule.action == "decrypt" {
+            if rule.body.is_empty() || rule.body.len() > 4096 {
+                return Err(ApiError::new(
+                    "validation",
+                    "Decrypt rules need a 1–4096 byte JSON cipher spec in body.",
+                ));
+            }
+            crate::decoder::AesCipher::parse(&rule.body)?;
+            if !matches!(
+                rule.key.to_ascii_lowercase().as_str(),
+                "" | "both" | "request" | "response"
+            ) {
+                return Err(ApiError::new(
+                    "validation",
+                    "Decrypt rule phase (key) must be request, response or both.",
+                ));
+            }
+        }
     }
     Ok(())
 }
 
 /// Reject rules an engine cannot honour instead of silently ignoring them.
 ///
-/// Breakpoints exist only in the sidecar; `host-filter`/`hosts`/`script` exist
-/// only in the Rust core pipeline.
+/// Breakpoints exist only in the sidecar; `host-filter`/`hosts`/`script`/`decrypt`
+/// exist only in the Rust core pipeline.
 pub fn validate_for_engine(rules: &[Rule], rust: bool) -> ApiResult<()> {
     for rule in rules {
         if rust {
@@ -226,10 +245,13 @@ pub fn validate_for_engine(rules: &[Rule], rust: bool) -> ApiResult<()> {
                     "Breakpoints are not implemented in the Rust capture core. Remove breakpoint rules before starting capture.",
                 ));
             }
-        } else if matches!(rule.action.as_str(), "host-filter" | "hosts" | "script") {
+        } else if matches!(
+            rule.action.as_str(),
+            "host-filter" | "hosts" | "script" | "decrypt"
+        ) {
             return Err(ApiError::new(
                 "unsupported",
-                "host-filter, hosts and script rules are only supported by the Rust capture core. Use rules with a sidecar action or select the Rust engine.",
+                "host-filter, hosts, script and decrypt rules are only supported by the Rust capture core. Use rules with a sidecar action or select the Rust engine.",
             ));
         }
     }

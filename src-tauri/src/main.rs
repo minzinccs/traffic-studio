@@ -57,6 +57,7 @@ fn main() {
             commands::packet_inspect,
             commands::packet_export,
             commands::decode_run,
+            commands::aes_decrypt,
             commands::sha_file,
             commands::runtime_diagnostics,
             commands::native_error_log,

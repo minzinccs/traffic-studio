@@ -8,6 +8,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod crypto;
+pub use crypto::{aes_decrypt, AesCipher, AesInput, AesOutput};
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DecodeInput {

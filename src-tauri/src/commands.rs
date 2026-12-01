@@ -12,6 +12,10 @@ pub fn decode_run(input: crate::decoder::DecodeInput) -> ApiResult<crate::decode
     crate::decoder::run(input)
 }
 #[tauri::command(async)]
+pub fn aes_decrypt(input: crate::decoder::AesInput) -> ApiResult<crate::decoder::AesOutput> {
+    crate::decoder::aes_decrypt(input)
+}
+#[tauri::command(async)]
 pub fn sha_file() -> ApiResult<Option<crate::decoder::FileHash>> {
     crate::decoder::hash_file()
 }

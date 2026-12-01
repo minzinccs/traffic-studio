@@ -68,6 +68,21 @@ struct RuleEntry {
     hook: Option<Box<dyn Hook>>,
 }
 
+/// A `decrypt` rule with its cipher spec parsed once at compile time.
+struct DecryptEntry {
+    rule: Rule,
+    cipher: crate::decoder::AesCipher,
+    request: bool,
+    response: bool,
+}
+
+/// Bodies decrypted for recording. `None` means "keep the wire bytes".
+#[derive(Default)]
+pub struct DecryptedBodies {
+    pub request: Option<Vec<u8>>,
+    pub response: Option<Vec<u8>>,
+}
+
 /// A response produced locally (mock, redirect or a script `respond`).
 pub struct SyntheticResponse {
     pub status: u16,
@@ -90,11 +105,15 @@ pub enum ResponseOutcome {
 /// Immutable, stage-ordered rule set. Compile once per revision.
 pub struct Pipeline {
     rules: Vec<RuleEntry>,
+    decryptors: Vec<DecryptEntry>,
 }
 
 impl Pipeline {
     pub fn empty() -> Self {
-        Self { rules: Vec::new() }
+        Self {
+            rules: Vec::new(),
+            decryptors: Vec::new(),
+        }
     }
 
     /// Validate and group rules. Fails with `unsupported` for breakpoints and
@@ -103,6 +122,7 @@ impl Pipeline {
         crate::rules::validate(&rules)?;
         crate::rules::validate_for_engine(&rules, true)?;
         let mut entries = Vec::with_capacity(rules.len());
+        let mut decryptors = Vec::new();
         for rule in rules {
             let hook: Option<Box<dyn Hook>> = if rule.action == "script" {
                 let phase = HookPhase::parse(&rule.key)?;
@@ -123,14 +143,80 @@ impl Pipeline {
             } else {
                 None
             };
+            if rule.action == "decrypt" {
+                let phase = HookPhase::parse(&rule.key)?;
+                decryptors.push(DecryptEntry {
+                    cipher: crate::decoder::AesCipher::parse(&rule.body)?,
+                    request: phase.request(),
+                    response: phase.response(),
+                    rule: rule.clone(),
+                });
+            }
             entries.push(RuleEntry { rule, hook });
         }
         entries.sort_by_key(|entry| Stage::of(&entry.rule.action).map_or(9, |stage| stage as u8));
-        Ok(Self { rules: entries })
+        Ok(Self {
+            rules: entries,
+            decryptors,
+        })
+    }
+
+    /// Decrypt bodies for the *recorded* copy of an exchange.
+    ///
+    /// Rules never change what the client receives: callers pass the wire bodies
+    /// to `decrypt_for_record` and spool the returned plaintext instead. The
+    /// first successful decryption wins per phase; up to four matching rules are
+    /// attempted so one bad key cannot mask a later working profile. Failures
+    /// fail open (`<id>:decrypt-error`) and leave the wire bytes untouched.
+    pub fn decrypt_for_record(
+        &self,
+        request: &HookRequest,
+        response: Option<&HookResponse>,
+        trace: &mut Vec<String>,
+    ) -> DecryptedBodies {
+        let mut result = DecryptedBodies::default();
+        if !self.host_allowed(request) {
+            return result;
+        }
+        let mut request_attempts = 0usize;
+        let mut response_attempts = 0usize;
+        for entry in &self.decryptors {
+            if !matches(&entry.rule, request) {
+                continue;
+            }
+            if entry.request && result.request.is_none() && request_attempts < 4 {
+                request_attempts += 1;
+                match entry.cipher.decrypt(&request.body_bytes()) {
+                    Ok(bytes) => {
+                        trace.push(format!("{}:decrypt-ok", entry.rule.id));
+                        result.request = Some(bytes);
+                    }
+                    Err(_) => trace.push(format!("{}:decrypt-error", entry.rule.id)),
+                }
+            }
+            if let Some(response) = response {
+                if entry.response && result.response.is_none() && response_attempts < 4 {
+                    response_attempts += 1;
+                    match entry.cipher.decrypt(&response.body_bytes()) {
+                        Ok(bytes) => {
+                            trace.push(format!("{}:decrypt-ok", entry.rule.id));
+                            result.response = Some(bytes);
+                        }
+                        Err(_) => trace.push(format!("{}:decrypt-error", entry.rule.id)),
+                    }
+                }
+            }
+        }
+        result
     }
 
     pub fn len(&self) -> usize {
         self.rules.len()
+    }
+
+    /// True when any rule decrypts recorded bodies (skips the extra body copy).
+    pub fn has_decryptors(&self) -> bool {
+        !self.decryptors.is_empty()
     }
 
     /// True when a `host-filter` set exists and the request host matches none.
@@ -539,6 +625,7 @@ mod tests {
     const MAP: &str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
     const GATEWAY: &str = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
     const MIRROR: &str = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+    const DECRYPT: &str = "ffffffff-ffff-4fff-8fff-ffffffffffff";
 
     fn compile(rules: Value) -> Pipeline {
         Pipeline::compile(serde_json::from_value(rules).expect("rules deserialize"))
@@ -918,5 +1005,48 @@ mod tests {
             .apply_request(&client(), &mut request, &mut trace)
             .await;
         assert!(trace.iter().any(|entry| entry.ends_with(":script-budget")));
+    }
+
+    #[test]
+    fn decrypt_rules_rewrite_only_the_recorded_body() {
+        use aes::cipher::generic_array::GenericArray;
+        use aes::cipher::{BlockEncrypt, KeyInit};
+        const KEY: &str = "2b7e151628aed2a6abf7158809cf4f3c";
+        let key: Vec<u8> = (0..KEY.len() / 2)
+            .map(|index| u8::from_str_radix(&KEY[index * 2..index * 2 + 2], 16).unwrap())
+            .collect();
+        let mut ciphertext = b"traffic-studio!!".to_vec();
+        aes::Aes128::new_from_slice(&key)
+            .unwrap()
+            .encrypt_block(GenericArray::from_mut_slice(&mut ciphertext));
+
+        let pipeline = compile(json!([
+            {"id": DECRYPT, "enabled": true, "match": "example.test", "action": "decrypt",
+             "key": "response",
+             "body": format!(r#"{{"mode":"ecb","key":"{KEY}","keyEncoding":"hex"}}"#)}
+        ]));
+        let request = request("http://example.test/x");
+        let response = HookResponse::from_parts(200, Vec::new(), &ciphertext);
+        let mut trace = Vec::new();
+        let decrypted = pipeline.decrypt_for_record(&request, Some(&response), &mut trace);
+        assert_eq!(decrypted.request, None);
+        assert_eq!(
+            decrypted.response.as_deref(),
+            Some(&b"traffic-studio!!"[..])
+        );
+        assert_eq!(trace, vec![format!("{DECRYPT}:decrypt-ok")]);
+
+        // A body that cannot be a CBC/ECB ciphertext fails open and leaves the
+        // wire bytes to be recorded as-is.
+        let bad = compile(json!([
+            {"id": DECRYPT, "enabled": true, "match": "example.test", "action": "decrypt",
+             "key": "response",
+             "body": r#"{"mode":"ecb","key":"00000000000000000000000000000000","keyEncoding":"hex"}"#}
+        ]));
+        let short = HookResponse::from_parts(200, Vec::new(), &ciphertext[..15]);
+        let mut trace = Vec::new();
+        let decrypted = bad.decrypt_for_record(&request, Some(&short), &mut trace);
+        assert_eq!(decrypted.response, None);
+        assert_eq!(trace, vec![format!("{DECRYPT}:decrypt-error")]);
     }
 }
