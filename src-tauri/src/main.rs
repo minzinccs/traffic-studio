@@ -9,6 +9,7 @@ mod domain;
 mod engine;
 mod http;
 mod integrations;
+mod mitm;
 mod packets;
 mod platform;
 mod protocols;

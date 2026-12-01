@@ -30,6 +30,10 @@ pub struct CaptureInput {
     pub target: Option<String>,
     #[serde(default)]
     pub ssl_intercept: bool,
+    /// Opt-in capture engine: `None`/`"sidecar"` keeps the Python mitmproxy path,
+    /// `"rust"` selects the loopback Rust core v0.
+    #[serde(default)]
+    pub engine: Option<String>,
 }
 fn regular() -> String {
     "regular".into()
@@ -45,17 +49,114 @@ pub struct CaptureStatus {
 }
 type Acknowledgements =
     Arc<Mutex<std::collections::HashMap<String, std::sync::mpsc::Sender<bool>>>>;
+type Emit = Arc<dyn Fn(&str, &str, &str, i64) + Send + Sync>;
+const RUST_STATUS_MESSAGE: &str = "Rust core v0: loopback HTTP forwarding only. HTTPS is tunnelled via CONNECT and not intercepted, so no HTTPS flows are recorded.";
+enum Engine {
+    Sidecar {
+        child: Child,
+        token: String,
+        reader: Option<std::thread::JoinHandle<()>>,
+        acks: Acknowledgements,
+        job: Option<crate::platform::job::ChildJob>,
+    },
+    Rust {
+        engine: crate::mitm::EngineHandle,
+        reader: Option<std::thread::JoinHandle<()>>,
+    },
+}
+impl Engine {
+    fn alive(&mut self) -> ApiResult<bool> {
+        match self {
+            Engine::Sidecar { child, .. } => Ok(child.try_wait()?.is_none()),
+            Engine::Rust { engine, .. } => Ok(engine.healthy()),
+        }
+    }
+    fn message(&self) -> &'static str {
+        match self {
+            Engine::Sidecar { .. } => {
+                "Native mitmproxy listener on 127.0.0.1. Windows proxy is unchanged."
+            }
+            Engine::Rust { .. } => RUST_STATUS_MESSAGE,
+        }
+    }
+    fn reader(&mut self) -> Option<std::thread::JoinHandle<()>> {
+        match self {
+            Engine::Sidecar { reader, .. } => reader.take(),
+            Engine::Rust { reader, .. } => reader.take(),
+        }
+    }
+    /// Abrupt teardown used when the worker or ingestion thread reported failure.
+    fn kill(&mut self) {
+        match self {
+            Engine::Sidecar { child, .. } => {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            Engine::Rust { engine, .. } => {
+                let _ = engine.stop();
+            }
+        }
+    }
+    /// Graceful teardown: asks the worker to stop, then kills anything that remains.
+    fn shutdown(&mut self) -> ApiResult<()> {
+        match self {
+            Engine::Sidecar {
+                child, token, job, ..
+            } => {
+                if let Some(stdin) = child.stdin.as_mut() {
+                    let _ = writeln!(stdin, "{}", json!({"token":token,"command":"shutdown"}));
+                }
+                let started = std::time::Instant::now();
+                while child.try_wait()?.is_none() && started.elapsed() < Duration::from_secs(3) {
+                    std::thread::sleep(Duration::from_millis(30));
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                drop(job.take());
+            }
+            Engine::Rust { engine, .. } => engine.stop()?,
+        }
+        Ok(())
+    }
+}
 struct Running {
-    child: Child,
-    token: String,
+    engine: Engine,
     workspace: String,
     session: String,
     port: u16,
-    reader: Option<std::thread::JoinHandle<()>>,
     healthy: Arc<AtomicBool>,
     db: Database,
-    acks: Acknowledgements,
-    job: crate::platform::job::ChildJob,
+}
+#[derive(Clone, Copy, PartialEq)]
+enum EngineChoice {
+    Sidecar,
+    Rust,
+}
+impl EngineChoice {
+    fn parse(input: &CaptureInput) -> ApiResult<Self> {
+        match input.engine.as_deref() {
+            None | Some("sidecar") => Ok(Self::Sidecar),
+            Some("rust") => {
+                if input.ssl_intercept {
+                    return Err(ApiError::new(
+                        "unsupported",
+                        "TLS interception is not implemented in the Rust capture core. Disable SSL interception or use the sidecar engine.",
+                    ));
+                }
+                if input.mode != "regular" {
+                    return Err(ApiError::new(
+                        "unsupported",
+                        "The Rust capture core v0 only supports regular mode. Use the sidecar engine for reverse/upstream capture.",
+                    ));
+                }
+                Ok(Self::Rust)
+            }
+            Some(_) => Err(ApiError::new(
+                "validation",
+                "Capture engine must be \"sidecar\" or \"rust\".",
+            )),
+        }
+    }
 }
 #[derive(Default)]
 pub struct CaptureRuntime {
@@ -102,21 +203,19 @@ impl CaptureRuntime {
             .lock()
             .map_err(|_| ApiError::new("runtime", "Capture worker unavailable."))?;
         if let Some(run) = guard.as_mut() {
-            if run.child.try_wait()?.is_none() && run.healthy.load(Ordering::Acquire) {
+            if run.engine.alive()? && run.healthy.load(Ordering::Acquire) {
                 return Ok(CaptureStatus {
                     state: "recording".into(),
                     workspace_id: Some(run.workspace.clone()),
                     session_id: Some(run.session.clone()),
                     port: Some(run.port),
-                    message: "Native mitmproxy listener on 127.0.0.1. Windows proxy is unchanged."
-                        .into(),
+                    message: run.engine.message().into(),
                 });
             }
             let mut run = guard.take().unwrap();
             crate::platform::native_log::record("capture_worker", "stopped_unexpectedly");
-            let _ = run.child.kill();
-            let _ = run.child.wait();
-            if let Some(reader) = run.reader.take() {
+            run.engine.kill();
+            if let Some(reader) = run.engine.reader() {
                 let _ = reader.join();
             }
             end_session(&run.db, &run.workspace, &run.session, "error");
@@ -144,6 +243,10 @@ impl CaptureRuntime {
                 "validation",
                 "Choose a nonzero localhost port.",
             ));
+        }
+        let engine = EngineChoice::parse(&input)?;
+        if engine == EngineChoice::Rust {
+            return self.start_rust(db, input, emit);
         }
         let proxy_mode = match input.mode.as_str() {
             "regular" => "regular".to_string(),
@@ -394,16 +497,104 @@ impl CaptureRuntime {
         set_session_state(db, &owner, &session, "recording");
         emit(&owner, &session, "session", 2);
         *guard = Some(Running {
-            child,
-            token,
+            engine: Engine::Sidecar {
+                child,
+                token,
+                reader: Some(reader),
+                acks,
+                job: Some(job),
+            },
             workspace: owner.clone(),
             session: session.clone(),
             port,
-            reader: Some(reader),
             healthy,
             db: db.clone(),
-            acks,
-            job,
+        });
+        drop(guard);
+        self.status()
+    }
+    /// Rust core v0: no certificate, rule pipeline or TLS interception is involved.
+    fn start_rust(
+        &self,
+        db: &Database,
+        input: CaptureInput,
+        emit: Emit,
+    ) -> ApiResult<CaptureStatus> {
+        let mut guard = self
+            .running
+            .lock()
+            .map_err(|_| ApiError::new("runtime", "Capture worker unavailable."))?;
+        if guard.is_some() {
+            return Err(ApiError::new(
+                "conflict",
+                "Stop the existing capture before starting another.",
+            ));
+        }
+        {
+            let connection = db.lock()?;
+            Database::require_workspace(&connection, &input.workspace_id)?;
+        }
+        let session = uuid::Uuid::new_v4().to_string();
+        let spool = db.root.join("capture-spool").join(&session);
+        std::fs::create_dir_all(&spool)?;
+        let (events, inbox) = std::sync::mpsc::sync_channel(crate::mitm::EVENT_QUEUE);
+        let mut handle = crate::mitm::MitmEngine::start(crate::mitm::MitmConfig {
+            port: input.port,
+            spool: spool.clone(),
+            events,
+        })?;
+        let port = handle.port();
+        let owner = input.workspace_id.clone();
+        let database = db.clone();
+        // Session intent exists before events are consumed. No synthetic flows are inserted.
+        if let Err(error) = db.save(SaveEntity{workspace_id:owner.clone(),id:session.clone(),kind:"session".into(),name:input.name,expected_revision:0,payload:json!({"source":"native_capture","state":"starting","engine":"rust","port":port,"certificateId":input.certificate_id,"createdAt":now(),"ownerPid":std::process::id(),"ownerStamp":crate::platform::process::stamp(std::process::id()).map(|v|v.to_string())})}) {
+            let _ = handle.stop();
+            return Err(error);
+        }
+        let healthy = Arc::new(AtomicBool::new(true));
+        let reader_health = healthy.clone();
+        let reader_owner = owner.clone();
+        let reader_session = session.clone();
+        let reader_emit = emit.clone();
+        let reader_db = database.clone();
+        let reader_spool = spool;
+        let reader = std::thread::spawn(move || {
+            let mut failed = false;
+            for mut event in inbox {
+                match reader_db.capture_event(
+                    &reader_owner,
+                    &reader_session,
+                    &reader_spool,
+                    &mut event,
+                ) {
+                    Ok((id, revision)) => reader_emit(&reader_owner, &id, "flow", revision),
+                    Err(_) => {
+                        failed = true;
+                        break;
+                    }
+                }
+            }
+            end_session(
+                &reader_db,
+                &reader_owner,
+                &reader_session,
+                if failed { "error" } else { "interrupted" },
+            );
+            reader_health.store(false, Ordering::Release);
+            reader_emit(&reader_owner, &reader_session, "session", 0);
+        });
+        set_session_state(db, &owner, &session, "recording");
+        emit(&owner, &session, "session", 2);
+        *guard = Some(Running {
+            engine: Engine::Rust {
+                engine: handle,
+                reader: Some(reader),
+            },
+            workspace: owner.clone(),
+            session: session.clone(),
+            port,
+            healthy,
+            db: database,
         });
         drop(guard);
         self.status()
@@ -414,17 +605,8 @@ impl CaptureRuntime {
             .lock()
             .map_err(|_| ApiError::new("runtime", "Capture worker unavailable."))?;
         if let Some(mut run) = guard.take() {
-            if let Some(stdin) = run.child.stdin.as_mut() {
-                let _ = writeln!(stdin, "{}", json!({"token":run.token,"command":"shutdown"}));
-            }
-            let started = std::time::Instant::now();
-            while run.child.try_wait()?.is_none() && started.elapsed() < Duration::from_secs(3) {
-                std::thread::sleep(Duration::from_millis(30));
-            }
-            let _ = run.child.kill();
-            let _ = run.child.wait();
-            drop(run.job);
-            if let Some(reader) = run.reader.take() {
+            run.engine.shutdown()?;
+            if let Some(reader) = run.engine.reader() {
                 let _ = reader.join();
             }
             end_session(&run.db, &run.workspace, &run.session, "stopped");
@@ -445,16 +627,26 @@ impl CaptureRuntime {
                 "Start capture before sending control commands.",
             )
         })?;
+        let (child, token, acks) = match &mut run.engine {
+            Engine::Sidecar {
+                child, token, acks, ..
+            } => (child, token, acks),
+            Engine::Rust { .. } => {
+                return Err(ApiError::new(
+                    "unsupported",
+                    "The Rust capture core v0 does not accept control commands. Rules and breakpoints require the sidecar engine.",
+                ))
+            }
+        };
         let id = uuid::Uuid::new_v4().to_string();
         command["operationId"] = json!(id);
-        command["token"] = json!(run.token);
+        command["token"] = json!(token);
         let (tx, rx) = std::sync::mpsc::channel();
-        run.acks
-            .lock()
+        acks.lock()
             .map_err(|_| ApiError::new("runtime", "Control worker unavailable."))?
             .insert(id.clone(), tx);
         let result = writeln!(
-            run.child
+            child
                 .stdin
                 .as_mut()
                 .ok_or_else(|| ApiError::new("runtime", "Capture control pipe closed"))?,
@@ -470,8 +662,7 @@ impl CaptureRuntime {
                 "Engine did not acknowledge the command; state is uncertain.",
             )),
         });
-        run.acks
-            .lock()
+        acks.lock()
             .map_err(|_| ApiError::new("runtime", "Control worker unavailable."))?
             .remove(&id);
         result
@@ -506,7 +697,7 @@ fn end_session(db: &Database, workspace: &str, session: &str, state: &str) {
     set_session_state(db, workspace, session, state);
 }
 impl Database {
-    fn capture_event(
+    pub(crate) fn capture_event(
         &self,
         workspace: &str,
         session: &str,

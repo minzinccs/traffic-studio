@@ -34,6 +34,7 @@ fn actual_http_capture_and_rule_effect() {
                 mode: "regular".into(),
                 target: None,
                 ssl_intercept: false,
+                engine: None,
             },
             Arc::new(|_, _, _, _| {}),
         )
@@ -152,6 +153,7 @@ fn actual_http3_reverse_capture() {
                 mode: "reverse".into(),
                 target: Some(format!("http3://localhost:{origin_port}")),
                 ssl_intercept: true,
+                engine: None,
             },
             Arc::new(|_, _, _, _| {}),
         )
@@ -204,13 +206,17 @@ fn worker_exit_is_not_reported_as_recording() {
                 mode: "regular".into(),
                 target: None,
                 ssl_intercept: false,
+                engine: None,
             },
             Arc::new(|_, _, _, _| {}),
         )
         .unwrap();
     {
         let mut guard = runtime.running.lock().unwrap();
-        guard.as_mut().unwrap().child.kill().unwrap();
+        match guard.as_mut().unwrap().engine {
+            Engine::Sidecar { ref mut child, .. } => child.kill().unwrap(),
+            Engine::Rust { .. } => panic!("fixture expects the sidecar engine"),
+        }
     }
     let mut status = runtime.status().unwrap();
     for _ in 0..50 {
@@ -263,6 +269,7 @@ fn gateway_preserves_path_and_method_filter() {
                 mode: "regular".into(),
                 target: None,
                 ssl_intercept: false,
+                engine: None,
             },
             Arc::new(|_, _, _, _| {}),
         )
@@ -320,6 +327,7 @@ fn response_breakpoint_edits_real_reply() {
                 mode: "regular".into(),
                 target: None,
                 ssl_intercept: false,
+                engine: None,
             },
             Arc::new(|_, _, _, _| {}),
         )
@@ -446,6 +454,7 @@ fn mirror_copies_request_without_credential_headers() {
                 mode: "regular".into(),
                 target: None,
                 ssl_intercept: false,
+                engine: None,
             },
             Arc::new(|_, _, _, _| {}),
         )
@@ -509,6 +518,7 @@ fn applied_rules_reload_before_capture_listener_starts() {
                     mode: "regular".into(),
                     target: None,
                     ssl_intercept: false,
+                    engine: None,
                 },
                 Arc::new(|_, _, _, _| {}),
             )
@@ -551,9 +561,197 @@ fn applied_rules_reload_before_capture_listener_starts() {
             mode: "regular".into(),
             target: None,
             ssl_intercept: false,
+            engine: None,
         },
         Arc::new(|_, _, _, _| {}),
     );
     assert!(result.is_err());
     assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
+}
+
+#[test]
+fn rust_engine_captures_http_end_to_end() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = Database::open(directory.path()).unwrap();
+    let workspace = db.create_workspace("Rust engine fixture").unwrap();
+    let ca = db.certificate_create().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let origin = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = origin.local_addr().unwrap();
+    let origin_thread = std::thread::spawn(move || {
+        let (mut socket, _) = origin.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        let mut request = [0u8; 8192];
+        socket.read(&mut request).unwrap();
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nrust")
+            .unwrap();
+    });
+    let runtime = CaptureRuntime::default();
+    let status = runtime
+        .start(
+            &db,
+            CaptureInput {
+                workspace_id: workspace.id.clone(),
+                name: "Rust session".into(),
+                port,
+                certificate_id: ca.id,
+                upstream_ca_pem: None,
+                mode: "regular".into(),
+                target: None,
+                ssl_intercept: false,
+                engine: Some("rust".into()),
+            },
+            Arc::new(|_, _, _, _| {}),
+        )
+        .unwrap();
+    assert_eq!(status.state, "recording");
+    assert_eq!(status.port, Some(port));
+    assert!(
+        status.message.contains("Rust core v0"),
+        "{}",
+        status.message
+    );
+    let rules = runtime
+        .rules(json!([]), 1)
+        .err()
+        .expect("rules must be rejected while the Rust core runs");
+    assert_eq!(rules.code, "unsupported");
+    let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    write!(
+        client,
+        "GET http://{address}/rust HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut response = String::new();
+    client.read_to_string(&mut response).unwrap();
+    assert!(response.ends_with("rust"), "{response}");
+    origin_thread.join().unwrap();
+    let mut rows = Vec::new();
+    for _ in 0..100 {
+        rows = db.query(&workspace.id, "flow", 10, 0).unwrap();
+        if !rows.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(rows.len(), 1, "expected one Rust-core flow");
+    assert_eq!(rows[0].payload["status"], 200);
+    assert_eq!(rows[0].payload["method"], "GET");
+    assert_eq!(rows[0].payload["url"], format!("http://{address}/rust"));
+    let session = db.query(&workspace.id, "session", 1, 0).unwrap();
+    assert_eq!(session[0].payload["state"], "recording");
+    assert_eq!(session[0].payload["engine"], "rust");
+    runtime.stop().unwrap();
+    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
+    let session = db.query(&workspace.id, "session", 1, 0).unwrap();
+    assert_eq!(session[0].payload["state"], "stopped");
+    assert_eq!(runtime.status().unwrap().state, "stopped");
+    let rules = runtime.rules(json!([]), 1);
+    assert_eq!(
+        rules
+            .err()
+            .expect("rules must be rejected when stopped")
+            .code,
+        "not_found"
+    );
+}
+
+#[test]
+fn rust_engine_port_conflict_leaves_no_partial_state() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = Database::open(directory.path()).unwrap();
+    let workspace = db.create_workspace("Rust conflict fixture").unwrap();
+    let ca = db.certificate_create().unwrap();
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = held.local_addr().unwrap().port();
+    let runtime = CaptureRuntime::default();
+    let error = runtime
+        .start(
+            &db,
+            CaptureInput {
+                workspace_id: workspace.id.clone(),
+                name: "Conflict session".into(),
+                port,
+                certificate_id: ca.id,
+                upstream_ca_pem: None,
+                mode: "regular".into(),
+                target: None,
+                ssl_intercept: false,
+                engine: Some("rust".into()),
+            },
+            Arc::new(|_, _, _, _| {}),
+        )
+        .err()
+        .expect("occupied port must fail");
+    assert_eq!(error.code, "conflict");
+    assert!(db
+        .query(&workspace.id, "session", 10, 0)
+        .unwrap()
+        .is_empty());
+    assert_eq!(runtime.status().unwrap().state, "stopped");
+    drop(held);
+}
+
+#[test]
+fn rust_engine_rejects_tls_interception_and_unknown_engines() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = Database::open(directory.path()).unwrap();
+    let workspace = db.create_workspace("Rust validation fixture").unwrap();
+    let ca = db.certificate_create().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let runtime = CaptureRuntime::default();
+    let input = |engine: &str, mode: &str, intercept: bool| CaptureInput {
+        workspace_id: workspace.id.clone(),
+        name: "Validation session".into(),
+        port,
+        certificate_id: ca.id.clone(),
+        upstream_ca_pem: None,
+        mode: mode.into(),
+        target: None,
+        ssl_intercept: intercept,
+        engine: Some(engine.into()),
+    };
+    let unknown = runtime
+        .start(
+            &db,
+            input("mitmproxy", "regular", false),
+            Arc::new(|_, _, _, _| {}),
+        )
+        .err()
+        .expect("unknown engine must fail");
+    assert_eq!(unknown.code, "validation");
+    let intercept = runtime
+        .start(
+            &db,
+            input("rust", "regular", true),
+            Arc::new(|_, _, _, _| {}),
+        )
+        .err()
+        .expect("TLS interception must fail");
+    assert_eq!(intercept.code, "unsupported");
+    assert!(intercept.message.contains("TLS interception"));
+    let reverse = runtime
+        .start(
+            &db,
+            input("rust", "reverse", false),
+            Arc::new(|_, _, _, _| {}),
+        )
+        .err()
+        .expect("reverse mode must fail");
+    assert_eq!(reverse.code, "unsupported");
+    assert!(db
+        .query(&workspace.id, "session", 10, 0)
+        .unwrap()
+        .is_empty());
+    assert_eq!(runtime.status().unwrap().state, "stopped");
 }
