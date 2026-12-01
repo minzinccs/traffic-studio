@@ -30,6 +30,10 @@ pub struct CaptureInput {
     pub target: Option<String>,
     #[serde(default)]
     pub ssl_intercept: bool,
+    /// Host patterns that must stay opaque tunnels even when the Rust core
+    /// intercepts TLS (`*`, `*.example.com`, `.example.com` or an exact host).
+    #[serde(default)]
+    pub ssl_bypass: Vec<String>,
     /// Opt-in capture engine: `None`/`"sidecar"` keeps the Python mitmproxy path,
     /// `"rust"` selects the loopback Rust core v0.
     #[serde(default)]
@@ -51,6 +55,7 @@ type Acknowledgements =
     Arc<Mutex<std::collections::HashMap<String, std::sync::mpsc::Sender<bool>>>>;
 type Emit = Arc<dyn Fn(&str, &str, &str, i64) + Send + Sync>;
 const RUST_STATUS_MESSAGE: &str = "Rust core v0: loopback HTTP forwarding only. HTTPS is tunnelled via CONNECT and not intercepted, so no HTTPS flows are recorded.";
+const RUST_INTERCEPT_MESSAGE: &str = "Rust core: loopback HTTP forwarding with HTTPS interception through the selected CA. Bypassed hosts and failed handshakes stay opaque tunnels and record no flow.";
 enum Engine {
     Sidecar {
         child: Child,
@@ -62,6 +67,7 @@ enum Engine {
     Rust {
         engine: crate::mitm::EngineHandle,
         reader: Option<std::thread::JoinHandle<()>>,
+        intercept: bool,
     },
 }
 impl Engine {
@@ -76,7 +82,12 @@ impl Engine {
             Engine::Sidecar { .. } => {
                 "Native mitmproxy listener on 127.0.0.1. Windows proxy is unchanged."
             }
-            Engine::Rust { .. } => RUST_STATUS_MESSAGE,
+            Engine::Rust {
+                intercept: true, ..
+            } => RUST_INTERCEPT_MESSAGE,
+            Engine::Rust {
+                intercept: false, ..
+            } => RUST_STATUS_MESSAGE,
         }
     }
     fn reader(&mut self) -> Option<std::thread::JoinHandle<()>> {
@@ -137,12 +148,6 @@ impl EngineChoice {
         match input.engine.as_deref() {
             None | Some("sidecar") => Ok(Self::Sidecar),
             Some("rust") => {
-                if input.ssl_intercept {
-                    return Err(ApiError::new(
-                        "unsupported",
-                        "TLS interception is not implemented in the Rust capture core. Disable SSL interception or use the sidecar engine.",
-                    ));
-                }
                 if input.mode != "regular" {
                     return Err(ApiError::new(
                         "unsupported",
@@ -513,7 +518,7 @@ impl CaptureRuntime {
         drop(guard);
         self.status()
     }
-    /// Rust core v0: no certificate, rule pipeline or TLS interception is involved.
+    /// Rust core: optional TLS interception using the stored CA. No rule pipeline.
     fn start_rust(
         &self,
         db: &Database,
@@ -534,6 +539,58 @@ impl CaptureRuntime {
             let connection = db.lock()?;
             Database::require_workspace(&connection, &input.workspace_id)?;
         }
+        // Nothing below touches the filesystem, so a rejected CA leaves no residue.
+        let tls = if input.ssl_intercept {
+            let ca = crate::mitm::MitmCa::from_db(db, &input.certificate_id)?;
+            Some(Arc::new(crate::mitm::CertCache::new(
+                ca,
+                crate::mitm::DEFAULT_TTL,
+                crate::mitm::DEFAULT_CAPACITY,
+            )))
+        } else {
+            None
+        };
+        if input.ssl_bypass.len() > 64
+            || input
+                .ssl_bypass
+                .iter()
+                .any(|pattern| pattern.trim().len() > 256)
+        {
+            return Err(ApiError::new(
+                "validation",
+                "SSL bypass is limited to 64 patterns of up to 256 characters.",
+            ));
+        }
+        let bypass: Vec<String> = input
+            .ssl_bypass
+            .iter()
+            .map(|pattern| pattern.trim())
+            .filter(|pattern| !pattern.is_empty())
+            .map(str::to_string)
+            .collect();
+        let upstream_ca = match input
+            .upstream_ca_pem
+            .as_deref()
+            .map(str::trim)
+            .filter(|pem| !pem.is_empty())
+        {
+            Some(pem) => {
+                if pem.len() > 65536 {
+                    return Err(ApiError::new(
+                        "validation",
+                        "Additional upstream CA must be a valid PEM up to 64 KiB.",
+                    ));
+                }
+                Some(reqwest::Certificate::from_pem(pem.as_bytes()).map_err(|_| {
+                    ApiError::new(
+                        "validation",
+                        "Additional upstream CA must be a valid PEM up to 64 KiB.",
+                    )
+                })?)
+            }
+            None => None,
+        };
+        let intercept = input.ssl_intercept;
         let session = uuid::Uuid::new_v4().to_string();
         let spool = db.root.join("capture-spool").join(&session);
         std::fs::create_dir_all(&spool)?;
@@ -542,16 +599,15 @@ impl CaptureRuntime {
             port: input.port,
             spool: spool.clone(),
             events,
-            // TLS interception is wired here once CONNECT termination lands.
-            tls: None,
-            bypass: Vec::new(),
-            upstream_ca: None,
+            tls,
+            bypass,
+            upstream_ca,
         })?;
         let port = handle.port();
         let owner = input.workspace_id.clone();
         let database = db.clone();
         // Session intent exists before events are consumed. No synthetic flows are inserted.
-        if let Err(error) = db.save(SaveEntity{workspace_id:owner.clone(),id:session.clone(),kind:"session".into(),name:input.name,expected_revision:0,payload:json!({"source":"native_capture","state":"starting","engine":"rust","port":port,"certificateId":input.certificate_id,"createdAt":now(),"ownerPid":std::process::id(),"ownerStamp":crate::platform::process::stamp(std::process::id()).map(|v|v.to_string())})}) {
+        if let Err(error) = db.save(SaveEntity{workspace_id:owner.clone(),id:session.clone(),kind:"session".into(),name:input.name,expected_revision:0,payload:json!({"source":"native_capture","state":"starting","engine":"rust","port":port,"certificateId":input.certificate_id,"sslIntercept":intercept,"createdAt":now(),"ownerPid":std::process::id(),"ownerStamp":crate::platform::process::stamp(std::process::id()).map(|v|v.to_string())})}) {
             let _ = handle.stop();
             return Err(error);
         }
@@ -593,6 +649,7 @@ impl CaptureRuntime {
             engine: Engine::Rust {
                 engine: handle,
                 reader: Some(reader),
+                intercept,
             },
             workspace: owner.clone(),
             session: session.clone(),

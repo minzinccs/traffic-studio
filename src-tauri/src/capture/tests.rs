@@ -34,6 +34,7 @@ fn actual_http_capture_and_rule_effect() {
                 mode: "regular".into(),
                 target: None,
                 ssl_intercept: false,
+                ssl_bypass: Vec::new(),
                 engine: None,
             },
             Arc::new(|_, _, _, _| {}),
@@ -153,6 +154,7 @@ fn actual_http3_reverse_capture() {
                 mode: "reverse".into(),
                 target: Some(format!("http3://localhost:{origin_port}")),
                 ssl_intercept: true,
+                ssl_bypass: Vec::new(),
                 engine: None,
             },
             Arc::new(|_, _, _, _| {}),
@@ -206,6 +208,7 @@ fn worker_exit_is_not_reported_as_recording() {
                 mode: "regular".into(),
                 target: None,
                 ssl_intercept: false,
+                ssl_bypass: Vec::new(),
                 engine: None,
             },
             Arc::new(|_, _, _, _| {}),
@@ -269,6 +272,7 @@ fn gateway_preserves_path_and_method_filter() {
                 mode: "regular".into(),
                 target: None,
                 ssl_intercept: false,
+                ssl_bypass: Vec::new(),
                 engine: None,
             },
             Arc::new(|_, _, _, _| {}),
@@ -327,6 +331,7 @@ fn response_breakpoint_edits_real_reply() {
                 mode: "regular".into(),
                 target: None,
                 ssl_intercept: false,
+                ssl_bypass: Vec::new(),
                 engine: None,
             },
             Arc::new(|_, _, _, _| {}),
@@ -454,6 +459,7 @@ fn mirror_copies_request_without_credential_headers() {
                 mode: "regular".into(),
                 target: None,
                 ssl_intercept: false,
+                ssl_bypass: Vec::new(),
                 engine: None,
             },
             Arc::new(|_, _, _, _| {}),
@@ -518,6 +524,7 @@ fn applied_rules_reload_before_capture_listener_starts() {
                     mode: "regular".into(),
                     target: None,
                     ssl_intercept: false,
+                    ssl_bypass: Vec::new(),
                     engine: None,
                 },
                 Arc::new(|_, _, _, _| {}),
@@ -561,6 +568,7 @@ fn applied_rules_reload_before_capture_listener_starts() {
             mode: "regular".into(),
             target: None,
             ssl_intercept: false,
+            ssl_bypass: Vec::new(),
             engine: None,
         },
         Arc::new(|_, _, _, _| {}),
@@ -604,6 +612,7 @@ fn rust_engine_captures_http_end_to_end() {
                 mode: "regular".into(),
                 target: None,
                 ssl_intercept: false,
+                ssl_bypass: Vec::new(),
                 engine: Some("rust".into()),
             },
             Arc::new(|_, _, _, _| {}),
@@ -685,6 +694,7 @@ fn rust_engine_port_conflict_leaves_no_partial_state() {
                 mode: "regular".into(),
                 target: None,
                 ssl_intercept: false,
+                ssl_bypass: Vec::new(),
                 engine: Some("rust".into()),
             },
             Arc::new(|_, _, _, _| {}),
@@ -701,7 +711,7 @@ fn rust_engine_port_conflict_leaves_no_partial_state() {
 }
 
 #[test]
-fn rust_engine_rejects_tls_interception_and_unknown_engines() {
+fn rust_engine_rejects_unknown_engines_and_reverse_mode() {
     let directory = tempfile::tempdir().unwrap();
     let db = Database::open(directory.path()).unwrap();
     let workspace = db.create_workspace("Rust validation fixture").unwrap();
@@ -719,6 +729,7 @@ fn rust_engine_rejects_tls_interception_and_unknown_engines() {
         mode: mode.into(),
         target: None,
         ssl_intercept: intercept,
+        ssl_bypass: Vec::new(),
         engine: Some(engine.into()),
     };
     let unknown = runtime
@@ -730,16 +741,6 @@ fn rust_engine_rejects_tls_interception_and_unknown_engines() {
         .err()
         .expect("unknown engine must fail");
     assert_eq!(unknown.code, "validation");
-    let intercept = runtime
-        .start(
-            &db,
-            input("rust", "regular", true),
-            Arc::new(|_, _, _, _| {}),
-        )
-        .err()
-        .expect("TLS interception must fail");
-    assert_eq!(intercept.code, "unsupported");
-    assert!(intercept.message.contains("TLS interception"));
     let reverse = runtime
         .start(
             &db,
@@ -754,4 +755,347 @@ fn rust_engine_rejects_tls_interception_and_unknown_engines() {
         .unwrap()
         .is_empty());
     assert_eq!(runtime.status().unwrap().state, "stopped");
+}
+
+#[test]
+fn rust_engine_rejects_oversized_ssl_bypass() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = Database::open(directory.path()).unwrap();
+    let workspace = db.create_workspace("Rust bypass fixture").unwrap();
+    let ca = db.certificate_create().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let runtime = CaptureRuntime::default();
+    let error = runtime
+        .start(
+            &db,
+            CaptureInput {
+                workspace_id: workspace.id.clone(),
+                name: "Bypass session".into(),
+                port,
+                certificate_id: ca.id,
+                upstream_ca_pem: None,
+                mode: "regular".into(),
+                target: None,
+                ssl_intercept: true,
+                ssl_bypass: (0..65)
+                    .map(|index| format!("host{index}.example"))
+                    .collect(),
+                engine: Some("rust".into()),
+            },
+            Arc::new(|_, _, _, _| {}),
+        )
+        .err()
+        .expect("oversized bypass list must fail");
+    assert_eq!(error.code, "validation");
+    assert!(db
+        .query(&workspace.id, "session", 10, 0)
+        .unwrap()
+        .is_empty());
+    assert_eq!(runtime.status().unwrap().state, "stopped");
+}
+
+/// Loopback HTTPS origin. A self-signed CA issues a `127.0.0.1` leaf; the engine
+/// dials the origin before it decides to intercept and drops that socket, so the
+/// origin keeps accepting until one handshake succeeds.
+struct TlsOrigin {
+    address: std::net::SocketAddr,
+    /// Origin CA: trusted by the client in bypass mode and passed to the engine as
+    /// `upstream_ca` when the proxy dials the origin itself.
+    ca_pem: String,
+    ca_der: Vec<u8>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+fn start_tls_origin(body: &str) -> TlsOrigin {
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let mut ca_params = rcgen::CertificateParams::default();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![
+        rcgen::KeyUsagePurpose::KeyCertSign,
+        rcgen::KeyUsagePurpose::CrlSign,
+    ];
+    let mut name = rcgen::DistinguishedName::new();
+    name.push(
+        rcgen::DnType::CommonName,
+        "Traffic Studio Capture Origin CA",
+    );
+    ca_params.distinguished_name = name;
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let issuer = rcgen::Issuer::from_ca_cert_pem(&ca_cert.pem(), ca_key).unwrap();
+    let leaf_key = rcgen::KeyPair::generate().unwrap();
+    let mut leaf_params = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
+    leaf_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+    leaf_params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+    let leaf = leaf_params.signed_by(&leaf_key, &issuer).unwrap();
+    let chain = vec![
+        rustls::pki_types::CertificateDer::from(leaf.der().as_ref().to_vec()),
+        rustls::pki_types::CertificateDer::from(ca_cert.der().as_ref().to_vec()),
+    ];
+    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
+        leaf_key.serialize_der(),
+    ));
+    let mut config = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(chain, key)
+        .unwrap();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let config = std::sync::Arc::new(config);
+    let ca_pem = ca_cert.pem();
+    let ca_der = ca_cert.der().as_ref().to_vec();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let body = body.to_string();
+    let thread = std::thread::spawn(move || {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let Ok(Ok((socket, _))) =
+                    tokio::time::timeout_at(deadline, listener.accept()).await
+                else {
+                    return;
+                };
+                // The pre-decision dial by the proxy never sends a ClientHello.
+                let Ok(mut stream) = tokio_rustls::TlsAcceptor::from(config.clone())
+                    .accept(socket)
+                    .await
+                else {
+                    continue;
+                };
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 4096];
+                loop {
+                    let Ok(read) = stream.read(&mut buffer).await else {
+                        return;
+                    };
+                    if read == 0 {
+                        return;
+                    }
+                    request.extend_from_slice(&buffer[..read]);
+                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                    if request.len() > 64 * 1024 {
+                        return;
+                    }
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                return;
+            }
+        });
+    });
+    TlsOrigin {
+        address,
+        ca_pem,
+        ca_der,
+        thread,
+    }
+}
+
+fn connect_reply(socket: &mut std::net::TcpStream) -> String {
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while socket.read(&mut byte).unwrap_or(0) > 0 {
+        head.push(byte[0]);
+        if head.windows(4).any(|window| window == b"\r\n\r\n") || head.len() > 8192 {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&head).to_string()
+}
+
+fn tls_client(
+    socket: std::net::TcpStream,
+    roots: &[Vec<u8>],
+) -> rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream> {
+    let mut store = rustls::RootCertStore::empty();
+    for der in roots {
+        store
+            .add(rustls::pki_types::CertificateDer::from(der.clone()))
+            .unwrap();
+    }
+    let config = rustls::ClientConfig::builder()
+        .with_root_certificates(store)
+        .with_no_client_auth();
+    let name = rustls::pki_types::ServerName::try_from("127.0.0.1".to_string()).unwrap();
+    let connection = rustls::ClientConnection::new(std::sync::Arc::new(config), name).unwrap();
+    rustls::StreamOwned::new(connection, socket)
+}
+
+fn read_until_contains(
+    stream: &mut impl Read,
+    needle: &str,
+    limit: usize,
+) -> std::io::Result<String> {
+    let mut text = String::new();
+    let mut buffer = [0u8; 1024];
+    while !text.contains(needle) && text.len() < limit {
+        let read = stream.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        text.push_str(&String::from_utf8_lossy(&buffer[..read]));
+    }
+    Ok(text)
+}
+
+#[test]
+fn rust_engine_intercepts_https_end_to_end() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = Database::open(directory.path()).unwrap();
+    let workspace = db.create_workspace("Rust TLS fixture").unwrap();
+    let ca = db.certificate_create().unwrap();
+    let ca_der: Vec<u8> = db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT der FROM device_certificates WHERE id=?1",
+            [&ca.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let origin = start_tls_origin("secure-body");
+    let origin_port = origin.address.port();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let runtime = CaptureRuntime::default();
+    let status = runtime
+        .start(
+            &db,
+            CaptureInput {
+                workspace_id: workspace.id.clone(),
+                name: "Intercept session".into(),
+                port,
+                certificate_id: ca.id,
+                upstream_ca_pem: Some(origin.ca_pem.clone()),
+                mode: "regular".into(),
+                target: None,
+                ssl_intercept: true,
+                ssl_bypass: Vec::new(),
+                engine: Some("rust".into()),
+            },
+            Arc::new(|_, _, _, _| {}),
+        )
+        .unwrap();
+    assert_eq!(status.state, "recording");
+    assert!(
+        status.message.contains("HTTPS interception"),
+        "{}",
+        status.message
+    );
+    let mut raw = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    raw.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    write!(
+        raw,
+        "CONNECT 127.0.0.1:{origin_port} HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\n\r\n"
+    )
+    .unwrap();
+    let reply = connect_reply(&mut raw);
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    let mut tls = tls_client(raw, &[ca_der]);
+    write!(
+        tls,
+        "GET /secure?q=1 HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let response = read_until_contains(&mut tls, "secure-body", 8192).unwrap();
+    origin.thread.join().unwrap();
+    let mut rows = Vec::new();
+    for _ in 0..100 {
+        rows = db.query(&workspace.id, "flow", 10, 0).unwrap();
+        if !rows.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        response.contains("secure-body"),
+        "{response} flows={:?}",
+        rows.iter().map(|row| &row.payload).collect::<Vec<_>>()
+    );
+    assert_eq!(rows.len(), 1, "expected one decrypted flow");
+    assert_eq!(
+        rows[0].payload["url"],
+        format!("https://127.0.0.1:{origin_port}/secure?q=1")
+    );
+    assert_eq!(rows[0].payload["method"], "GET");
+    assert_eq!(rows[0].payload["status"], 200);
+    assert_eq!(rows[0].payload["responseBody"]["size"], 11);
+    let session = db.query(&workspace.id, "session", 1, 0).unwrap();
+    assert_eq!(session[0].payload["sslIntercept"], true);
+    runtime.stop().unwrap();
+}
+
+#[test]
+fn rust_engine_bypass_keeps_connect_tunnels_opaque() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = Database::open(directory.path()).unwrap();
+    let workspace = db.create_workspace("Rust bypass fixture").unwrap();
+    let ca = db.certificate_create().unwrap();
+    let origin = start_tls_origin("bypass-body");
+    let origin_port = origin.address.port();
+    let origin_der = origin.ca_der.clone();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let runtime = CaptureRuntime::default();
+    runtime
+        .start(
+            &db,
+            CaptureInput {
+                workspace_id: workspace.id.clone(),
+                name: "Bypass session".into(),
+                port,
+                certificate_id: ca.id,
+                upstream_ca_pem: None,
+                mode: "regular".into(),
+                target: None,
+                ssl_intercept: true,
+                ssl_bypass: vec!["127.0.0.1".into()],
+                engine: Some("rust".into()),
+            },
+            Arc::new(|_, _, _, _| {}),
+        )
+        .unwrap();
+    let mut raw = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    raw.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    write!(
+        raw,
+        "CONNECT 127.0.0.1:{origin_port} HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\n\r\n"
+    )
+    .unwrap();
+    let reply = connect_reply(&mut raw);
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    // The bypassed tunnel is opaque: the client sees the origin certificate.
+    let mut tls = tls_client(raw, &[origin_der]);
+    write!(
+        tls,
+        "GET /bypass HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let response = read_until_contains(&mut tls, "bypass-body", 8192).unwrap();
+    assert!(response.contains("bypass-body"), "{response}");
+    origin.thread.join().unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        db.query(&workspace.id, "flow", 10, 0).unwrap().is_empty(),
+        "bypassed tunnels must not record flows"
+    );
+    runtime.stop().unwrap();
 }
