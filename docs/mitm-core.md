@@ -7,17 +7,24 @@ engine.
 
 - Milestone 2 shipped the transport (HTTP forwarding + opaque CONNECT tunnels).
 - Milestone 3 adds TLS interception, the host bypass list and decrypted flow capture.
+- Milestone 4 adds the ordered rule pipeline, the unified hook ABI and the built-in
+  JavaScript (`rquickjs`) script adapter.
 
 ## Module layout
 
 ```
 src-tauri/src/mitm/
-  mod.rs     MitmEngine, EngineHandle, MitmConfig, HTTP forwarding, CONNECT termination
-  hello.rs   ClientHello/SNI parser (incremental, total, never panics)
-  ca.rs      MitmCa: stored CA row + DPAPI-unprotected key → rcgen issuer
-  tls.rs     CertCache: per-host ECDSA P-256 leaves inside rustls ServerConfigs
-  bypass.rs  Host bypass matching (*, *.host, .host, exact)
-  tests.rs   Loopback tests (HTTP, CONNECT, interception, bypass, spooling, limits)
+  mod.rs      MitmEngine, EngineHandle, MitmConfig, HTTP forwarding, CONNECT termination
+  hello.rs    ClientHello/SNI parser (incremental, total, never panics)
+  ca.rs       MitmCa: stored CA row + DPAPI-unprotected key → rcgen issuer
+  tls.rs      CertCache: per-host ECDSA P-256 leaves inside rustls ServerConfigs
+  bypass.rs   Host bypass matching (*, *.host, .host, exact)
+  pipeline.rs Ordered rule stages, RuleStore snapshots, built-in rule effects
+  hook.rs     Hook ABI (request/response in, Continue|Modify|Respond|Drop out), limits
+  tests.rs    Loopback tests (HTTP, CONNECT, interception, bypass, spooling, limits)
+src-tauri/src/scripts/
+  hook.rs          Bounded rquickjs evaluator for one hook exchange
+  hook_runner.js   Sandbox bootstrap: serialise request, call onRequest/onResponse
 src-tauri/src/capture/mod.rs
              CaptureRuntime dispatches engine = "sidecar" | "rust"
 ```
@@ -104,6 +111,73 @@ entries are ignored. Matching is case-insensitive on the normalised host (one tr
 - Bypassed, non-TLS and failed-handshake tunnels record **no** flow — the app never
   claims capture it did not perform.
 
+## Rule pipeline
+
+The applied `rule_set` is compiled into one immutable `Pipeline` per revision and
+shared through `RuleStore` (`RwLock<Arc<Pipeline>>`); every request takes a snapshot,
+so a live `rules` update never mixes two revisions inside one exchange. Stages run in
+a fixed order regardless of document order, and rules inside a stage keep document
+order (stable sort).
+
+| Stage | Actions | Behavior |
+| --- | --- | --- |
+| `host-filter` | `host-filter` | Global allow-list: when any enabled filter exists and no filter matches the method+host substring, **all** rules are skipped for that exchange |
+| `hosts` | `hosts` | Rewrites only the URL authority (`target` = plain `host[:port]`) |
+| `block` | `drop` | Ends the exchange; client gets `502` and the flow records `"Request dropped by rule"` |
+| `rewrite` | `mock`, `redirect`, `request-header`, `request-body`, `response-header`, `response-body` | `mock`/`redirect` synthesize a local reply (short-circuit); header/body rewrites apply on their leg |
+| `map` | `map-remote`, `gateway`, `mirror` | `map-remote` replaces the whole URL, `gateway` swaps origin and keeps path/query, `mirror` copies the request to another origin without `authorization`/`cookie`/`proxy-authorization` |
+| `throttle` | `delay` | Sleeps `delayMs` (capped at 30 s) before forwarding |
+| `script` | `script` | Runs the JS hook (see below) |
+
+`mock`/`redirect`/script `respond` and `drop` short-circuit the request leg; the
+response leg still runs `response-header`/`response-body`/response scripts over the
+synthesized reply, so traces stay truthful. URL changes synchronize the outgoing
+`host` header, and hop-by-hop headers (including `content-length`) are recalculated by
+`reqwest` instead of being replayed stale.
+
+Trace ids follow the sidecar format: the bare rule id for a normal application, plus
+`<rule-id>:mirror-ok` / `:mirror-error` / `:mirror-body-limit` for mirrors and
+`<rule-id>:script-error` / `:script-budget` for scripts. A failing, timing-out or
+invalid script is **fail-open**: the exchange keeps flowing unchanged and the trace
+names the rule that failed. At most 8 script rules run per phase; later script rules
+record `:script-budget` and are skipped.
+
+Engine scoping is enforced at validation: the Rust core rejects `breakpoint` and
+`response-breakpoint` with `unsupported`, and the sidecar rejects the Rust-only
+`host-filter`/`hosts`/`script` actions, so neither engine silently ignores a rule it
+cannot honor.
+
+## Hook ABI
+
+Built-in rules and script rules share one contract (`mitm/hook.rs`): a hook receives
+a request (and, on the response leg, a response) and answers with exactly one action.
+
+```jsonc
+// request seen by the script (binary bodies arrive as body:null + binaryBody:true)
+{"method":"GET","url":"http://host/path","headers":[{"key":"host","value":"host"}],
+ "body":"text or null","binaryBody":false}
+
+// allowed answers
+{"action":"continue"}
+{"action":"modify","request":{"method":"POST","url":"...","headers":[...],"body":"..."}}
+{"action":"modify","response":{"status":200,"headers":[...],"body":"..."}}
+{"action":"respond","status":200,"headers":[...],"body":"text"}
+{"action":"drop"}
+```
+
+A missing callback, `null` or `continue` leaves the exchange untouched. `Modify`
+fields are optional per field; omitted fields keep their current value. The response
+callback receives `onResponse(request, response)` and may also answer `respond`/`drop`.
+Callback names accept snake_case and camelCase.
+
+Script rules reuse the existing `rule_set` shape: `action: "script"`, JS source in
+`body`, and `key` selecting the phase (`request`, `response` or `both`, default
+`both`). Limits: 64 KiB source, 4 MiB body, 200 headers, 8 KiB per header value,
+8 KiB URL, 1 MiB returned action. Scripts are synchronous — an `async` callback is
+rejected — and get no file, network, shell, module or `require` bindings; the runtime
+heap is 16 MiB, the stack 256 KiB and the deadline one second. Non-UTF-8 bodies are
+preserved byte-for-byte when no script replaces them.
+
 ## Capability matrix
 
 | Capability | Rust core |
@@ -114,8 +188,12 @@ entries are ignored. Matching is case-insensitive on the normalised host (one tr
 | Per-host certificate cache | yes (1 h TTL, 256 hosts, LRU) |
 | Host bypass list | yes (`ssl_bypass`) |
 | Decrypted flows through the sidecar event contract | yes |
-| Rule pipeline, breakpoints, rewrite, scripts | **no** |
-| Control commands (`rules`, `decision`) | **no** — `CaptureRuntime::control/rules` return `unsupported` |
+| Ordered rule pipeline (`host-filter → hosts → block → rewrite → map → throttle → script`) | yes |
+| Rule actions: `host-filter`, `hosts`, `drop`, `mock`, `redirect`, `request/response-header`, `request/response-body`, `map-remote`, `gateway`, `mirror`, `delay` | yes |
+| Script rules (built-in JS `rquickjs` adapter, request and response hooks) | yes |
+| Breakpoints (`breakpoint`, `response-breakpoint`) | **no** — rejected with `unsupported` |
+| Rule control command (`rules`) | yes — compiled and swapped live |
+| Breakpoint control command (`decision`) | **no** — `unsupported` |
 | Reverse/upstream mode | **no** — rejected with `unsupported` |
 | Windows proxy / OS trust changes | **no** |
 
@@ -166,6 +244,12 @@ behind. `ssl_bypass` is validated the same way (list size and pattern length).
 `capture::available()` still gates only the Python runtime; the Rust core needs no
 runtime installation, just the compiled app.
 
+While the Rust core runs, the `rules` control command validates the document, rejects
+listener-recursion targets, compiles a new `Pipeline` and swaps it atomically; a rule
+the core cannot honor (a breakpoint) rejects the whole update with `unsupported` and
+the previous pipeline keeps serving traffic. The update is synchronous, so the caller
+never sees a rule revision the proxy is not already using.
+
 Lifecycle for the Rust engine mirrors the sidecar path: a `session` entity is created
 (`source: "native_capture"`, `engine: "rust"`, `sslIntercept`, `state: "starting"`),
 the ingestion thread funnels events through `capture_event` and the revision callback,
@@ -179,18 +263,19 @@ Honest status text while the Rust core runs:
 > Bypassed hosts and failed handshakes stay opaque tunnels and record no flow.
 
 (tunnel-only runs keep the older "Rust core v0: loopback HTTP forwarding only…"
-message.)
+message.) When the applied rule set is non-empty the status appends
+`N rule(s) run in pipeline order (host-filter, hosts, block, rewrite, map, throttle, script).`
 
 No React surface selects `engine: "rust"` yet: the option is exercised by the Rust
 tests, so the UI still presents the sidecar path as the only real capture engine.
+Rules themselves are still edited as raw JSON in the existing native rules view; the
+new `host-filter`/`hosts`/`script` actions are not exposed as form controls.
 
 ## Next slices
 
 1. **UI selection** for the Rust engine plus honest capability copy (engine toggle,
-   `ssl_intercept`, bypass list), gated on the CA being trust-installed.
-2. **Ordered rule pipeline** behind the existing rule documents:
-   `host_filter → hosts → block → rewrite → map → breakpoint → throttle → script`,
-   with the same trace ids the sidecar emits.
-3. **Unified hook contract** so the rule pipeline, the script runtime and future
-   plugins share one request/response hook API instead of engine-specific adapters.
-4. **HTTP/2 and upgrades** on the decrypted path, and configurable cache TTL/size.
+   `ssl_intercept`, bypass list, applied rule summary), gated on the CA being
+   trust-installed.
+2. **More hook adapters** behind the same ABI: WASM (Go/Rust) and Python workers, with
+   the same deadline/limit envelope as the built-in JS runtime.
+3. **HTTP/2 and upgrades** on the decrypted path, and configurable cache TTL/size.
