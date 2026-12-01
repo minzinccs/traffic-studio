@@ -15,8 +15,9 @@
 //   UI_RESET=1        clear the app diagnostic ring and reload before driving
 //   CDP_PORT          debugging port (default 9222)
 //
-// Rail indexes follow App.tsx: 0 Traffic, 1 API client, 2 Rules, 3 History, 4 Tracker, 5 Analytics,
-// 6 Environments, 7 Devices, 8 Toolbox, 9 Mixed workspace, 10 Toggle sidebar, 11 Settings.
+// Rail indexes follow App.tsx: 0 Traffic, 1 API client, 2 Rules, 3 Tracker, 4 Toolbox,
+// 5 Toggle sidebar, 6 Settings. History, Devices, Environments and Analytics moved into the
+// View menu, so drive them with a `check`/click expression instead of a rail index.
 // `check` is a JS expression whose value is recorded; it is how a test asserts real screen state.
 //
 // Only real console/exception/log entries are counted as problems. Optional tooling the app reports
