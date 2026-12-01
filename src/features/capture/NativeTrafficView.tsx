@@ -148,7 +148,7 @@ export function NativeTrafficView({ direction = 'horizontal', onConfigure, onNew
         <div className={`native-traffic-split${direction === 'vertical' ? ' vertical' : ''}`}>
           <div className="native-traffic-table-wrap">
             <table>
-              <thead><tr><th>Started</th><th>Method</th><th>URL</th><th>Status</th><th>Protocol</th><th>Duration</th></tr></thead>
+              <thead><tr><th>Started</th><th>Method</th><th>URL</th><th>Status</th><th>Protocol</th><th>Duration</th><th>App</th></tr></thead>
               <tbody>
                 {shown.map((row) => (
                   <tr key={row.id}>
@@ -158,6 +158,7 @@ export function NativeTrafficView({ direction = 'horizontal', onConfigure, onNew
                     <td>{row.payload.error ? 'Error' : String(row.payload.status ?? '—')}</td>
                     <td>{String(row.payload.protocol)}</td>
                     <td>{String(row.payload.durationMs)} ms</td>
+                    <td>{typeof row.payload.app === 'string' && row.payload.app ? row.payload.app : '—'}</td>
                   </tr>
                 ))}
               </tbody>

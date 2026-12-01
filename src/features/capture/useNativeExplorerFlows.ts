@@ -67,6 +67,7 @@ export function mapStoredFlowToExplorerFlow(row: StoredEntity): Flow {
     duration: Number(payload.durationMs ?? 0) || 0,
     size: formatBodySize(payload.responseBody),
     scheme,
+    app: typeof payload.app === 'string' && payload.app ? payload.app : undefined,
   };
 }
 

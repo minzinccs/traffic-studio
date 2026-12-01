@@ -892,6 +892,7 @@ fn flow_event(
         "error": error,
         "trace": trace,
         "clientAddress": [peer.ip().to_string(), peer.port()],
+        "app": crate::platform::attribution::application_for_peer(peer),
         "serverAddress": [server.0, server.1],
         "droppedEvents": state.dropped.load(Ordering::Relaxed),
     });

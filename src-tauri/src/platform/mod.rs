@@ -1,3 +1,4 @@
+pub mod attribution;
 pub mod content_lock;
 pub mod diagnostics;
 pub mod job;
