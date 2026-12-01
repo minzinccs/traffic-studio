@@ -134,6 +134,7 @@ order (stable sort).
 | `map` | `map-remote`, `gateway`, `mirror` | `map-remote` replaces the whole URL, `gateway` swaps origin and keeps path/query, `mirror` copies the request to another origin without `authorization`/`cookie`/`proxy-authorization` |
 | `throttle` | `delay` | Sleeps `delayMs` (capped at 30 s) before forwarding |
 | `script` | `script` | Runs the JS hook (see below) |
+| record-only | `decrypt` | AES-decrypts the **recorded** request/response body; wire bytes stay untouched (see below) |
 
 `mock`/`redirect`/script `respond` and `drop` short-circuit the request leg; the
 response leg still runs `response-header`/`response-body`/response scripts over the
@@ -142,16 +143,46 @@ synthesized reply, so traces stay truthful. URL changes synchronize the outgoing
 `reqwest` instead of being replayed stale.
 
 Trace ids follow the sidecar format: the bare rule id for a normal application, plus
-`<rule-id>:mirror-ok` / `:mirror-error` / `:mirror-body-limit` for mirrors and
-`<rule-id>:script-error` / `:script-budget` for scripts. A failing, timing-out or
-invalid script is **fail-open**: the exchange keeps flowing unchanged and the trace
-names the rule that failed. At most 8 script rules run per phase; later script rules
-record `:script-budget` and are skipped.
+`<rule-id>:mirror-ok` / `:mirror-error` / `:mirror-body-limit` for mirrors,
+`<rule-id>:script-error` / `:script-budget` for scripts, and
+`<rule-id>:decrypt-ok` / `:decrypt-error` for stored-body decryption. A failing,
+timing-out or invalid script is **fail-open**: the exchange keeps flowing unchanged and
+the trace names the rule that failed. At most 8 script rules run per phase; later script
+rules record `:script-budget` and are skipped.
 
 Engine scoping is enforced at validation: the Rust core rejects `breakpoint` and
 `response-breakpoint` with `unsupported`, and the sidecar rejects the Rust-only
-`host-filter`/`hosts`/`script` actions, so neither engine silently ignores a rule it
-cannot honor.
+`host-filter`/`hosts`/`script`/`decrypt` actions, so neither engine silently ignores a
+rule it cannot honor.
+
+### Rule-based body decryption
+
+`decrypt` rules exist to inspect encrypted payloads without changing traffic. The rule's
+`body` is a JSON cipher spec (≤ 4 KiB) and `key` selects the phase (`request`,
+`response`, `both`; empty means both):
+
+```jsonc
+{"id":"<uuid>","enabled":true,"match":"api.example.test","action":"decrypt","key":"response",
+ "body":"{\"mode\":\"cbc\",\"key\":\"<hex/base64/utf8>\",\"iv\":\"...\",\"padding\":true,\"keyEncoding\":\"hex\"}"}
+```
+
+Supported modes are AES-CBC, AES-ECB and AES-CTR with 16/24/32-byte keys; PKCS#7
+padding is applied only when `padding: true` and only for CBC/ECB. Rule bodies are always
+decrypted as raw wire bytes; key/IV text encodings are honoured, while the decoder-only
+`inputEncoding` field is ignored here. The cipher spec is
+parsed once at `Pipeline::compile`, so a bad mode, key length or IV rejects the whole
+rule update at `rules` time. Decryption runs immediately before bodies are spooled: the
+first successful rule per phase replaces the recorded copy, up to four matching rules
+are attempted, and failures fail open (`:decrypt-error`) so the wire bytes are stored
+unchanged. What the client receives is never decrypted or re-encrypted by this rule.
+
+The same cipher is available on demand through the `aes_decrypt` command (used by the
+Decoder tool); it accepts the same fields plus `input`, returns `text` when the
+plaintext is valid UTF-8, always returns `base64`, and reports `bytes`, `sha256`,
+`keyBits` and `mode`. Decoded bodies are capped at 8 MiB.
+
+Cipher keys live in the rule document itself (workspace database), not in the encrypted
+secrets vault, so use a key you can rotate and avoid sharing exported rule sets.
 
 ## Hook ABI
 
@@ -261,8 +292,8 @@ decrypted HTTPS:
  "status":200,"startedAt":1699999999000,"durationMs":12,
  "requestHeaders":[{"key":"host","value":"..."}],"responseHeaders":[{"key":"content-type","value":"..."}],
  "requestBody":{"sha256":"<64 hex>","size":12},"responseBody":{"sha256":"<64 hex>","size":34},
- "error":null,"trace":[],"clientAddress":["127.0.0.1",1234],"serverAddress":["127.0.0.1",443],
- "droppedEvents":0}
+ "error":null,"trace":[],"clientAddress":["127.0.0.1",1234],"app":"chrome.exe",
+ "serverAddress":["127.0.0.1",443],"droppedEvents":0}
 ```
 
 `requestBody`/`responseBody` are omitted when there is no body. Bodies are written to
@@ -272,6 +303,34 @@ copying them into the content store. Raw body bytes never enter the event.
 
 The event queue is a bounded `sync_channel(128)`; overflow increments `droppedEvents`
 on later events instead of blocking the proxy or inventing data.
+
+### Process attribution
+
+`app` names the executable (for example `chrome.exe`) that owns the client socket. The
+Rust core asks the Windows extended TCP table (`GetExtendedTcpTable`, owner-PID class)
+for the PID bound to the client's loopback port, then `QueryFullProcessImageNameW` for
+its image name. Attribution is loopback-only: a LAN client cannot be mapped to a local
+process, so those flows carry `app: null`. Lookups are cached for one second (bounded to
+256 ports) so a burst of flows does not snapshot the table per request, and any failure
+is non-fatal — the flow simply has no application. Service PIDs (≤ 4) are rejected.
+
+### Body decoding and large tables
+
+Stored bodies can be decoded as `identity`, `gzip`, `deflate`, `br` or `zstd`; stacked
+or unknown `Content-Encoding` values are rejected with `unsupported` instead of guessed,
+and decompressed output is capped at 8 MiB.
+
+The traffic table is windowed in both code paths: only the rows intersecting the
+viewport (plus an overscan) are mounted, and spacers preserve the real scrollbar. The
+window math lives in `src/features/capture/virtualWindow.ts` (pure, unit-tested against
+100k rows in `tests/virtual-window.mjs`); scroll offsets are applied at most once per
+animation frame and React state changes only when the mounted row range changes, not on
+every pixel. Header height is measured instead of hard-coded so density/theme changes
+stay aligned, and keyboard navigation scrolls by exact row offsets.
+
+The native explorer still reads flows in 200-row pages (`entity_query`/`flow_search`
+clamp limits to 200), so native browsing beyond that needs a compact flow-index query;
+the windowing above already keeps the client-side table cheap when more rows arrive.
 
 ## Selecting the engine
 
@@ -329,3 +388,6 @@ controls, so the Python "not sandboxed" warning lives in these docs rather than 
 2. **Rule editor support** for the pipeline actions and script adapters, including a
    prominent isolation note for Python rules and a module picker for WASM.
 3. **HTTP/2 and upgrades** on the decrypted path, and configurable cache TTL/size.
+4. **Flow index at scale**: a compact `(id, startedAt, method, host, path, status)` query
+   plus cursor paging so the native explorer can browse 10k–100k flows without loading
+   payloads, and a Decoder form for saved baseline keys instead of per-rule JSON specs.
