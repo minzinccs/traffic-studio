@@ -871,6 +871,216 @@ fn rust_engine_rejects_breakpoint_rules_before_start() {
 }
 
 #[test]
+fn rust_engine_runs_wasm_script_rules_end_to_end() {
+    use base64::Engine as _;
+    use sha2::{Digest, Sha256};
+
+    let directory = tempfile::tempdir().unwrap();
+    let db = Database::open(directory.path()).unwrap();
+    let workspace = db.create_workspace("Rust wasm fixture").unwrap();
+    let ca = db.certificate_create().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let origin = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = origin.local_addr().unwrap();
+    let origin_thread = std::thread::spawn(move || {
+        let (mut socket, _) = origin.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        let mut seen = String::new();
+        let mut buffer = [0u8; 4096];
+        while !seen.contains("wasm body") {
+            match socket.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(count) => seen.push_str(&String::from_utf8_lossy(&buffer[..count])),
+            }
+        }
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\norigin")
+            .unwrap();
+        seen
+    });
+    let runtime = CaptureRuntime::default();
+    runtime
+        .start(
+            &db,
+            CaptureInput {
+                workspace_id: workspace.id.clone(),
+                name: "Rust wasm session".into(),
+                port,
+                certificate_id: ca.id,
+                upstream_ca_pem: None,
+                mode: "regular".into(),
+                target: None,
+                ssl_intercept: false,
+                ssl_bypass: Vec::new(),
+                engine: Some("rust".into()),
+            },
+            Arc::new(|_, _, _, _| {}),
+        )
+        .unwrap();
+    let script = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    assert_eq!(
+        runtime
+            .rules(
+                json!([{"id": script, "enabled": true, "match": "/wasm", "action": "script",
+                        "adapter": "lua", "key": "request", "body": "x"}]),
+                1,
+            )
+            .unwrap_err()
+            .code,
+        "validation"
+    );
+    let action = r#"{"action":"modify","request":{"body":"wasm body"}}"#;
+    let guest = format!(
+        r#"(module
+  (memory (export "memory") 1)
+  (data (i32.const 0) "{}")
+  (func (export "alloc") (param i32) (result i32) i32.const 4096)
+  (func (export "on_request") (param i32 i32) (result i64) i64.const {}))"#,
+        action.replace('"', "\\\""),
+        action.len()
+    );
+    let module =
+        base64::engine::general_purpose::STANDARD.encode(wat::parse_str(&guest).expect("wat"));
+    runtime
+        .rules(
+            json!([{"id": script, "enabled": true, "match": "/wasm", "action": "script",
+                    "adapter": "wasm", "key": "request", "body": module}]),
+            2,
+        )
+        .expect("wasm script rules apply");
+    let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    write!(
+        client,
+        "POST http://{address}/wasm HTTP/1.1\r\nHost: {address}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut response = String::new();
+    client.read_to_string(&mut response).unwrap();
+    assert!(response.ends_with("origin"), "{response}");
+    let seen = origin_thread.join().unwrap();
+    assert!(seen.contains("wasm body"), "{seen}");
+    let mut rows = Vec::new();
+    for _ in 0..100 {
+        rows = db.query(&workspace.id, "flow", 10, 0).unwrap();
+        if !rows.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(rows.len(), 1, "expected one wasm flow");
+    let flow = &rows[0].payload;
+    assert_eq!(flow["trace"][0], script);
+    assert_eq!(
+        flow["requestBody"]["sha256"],
+        format!("{:x}", Sha256::digest(b"wasm body"))
+    );
+    runtime.stop().unwrap();
+}
+
+#[test]
+fn rust_engine_runs_python_script_rules_end_to_end() {
+    use sha2::{Digest, Sha256};
+
+    if !crate::scripts::python_available() {
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let db = Database::open(directory.path()).unwrap();
+    let workspace = db.create_workspace("Rust python fixture").unwrap();
+    let ca = db.certificate_create().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let origin = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = origin.local_addr().unwrap();
+    let origin_thread = std::thread::spawn(move || {
+        let (mut socket, _) = origin.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        let mut seen = String::new();
+        let mut buffer = [0u8; 4096];
+        while !(seen.contains("python body") && seen.contains("x-python")) {
+            match socket.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(count) => seen.push_str(&String::from_utf8_lossy(&buffer[..count])),
+            }
+        }
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\norigin")
+            .unwrap();
+        seen
+    });
+    let runtime = CaptureRuntime::default();
+    runtime
+        .start(
+            &db,
+            CaptureInput {
+                workspace_id: workspace.id.clone(),
+                name: "Rust python session".into(),
+                port,
+                certificate_id: ca.id,
+                upstream_ca_pem: None,
+                mode: "regular".into(),
+                target: None,
+                ssl_intercept: false,
+                ssl_bypass: Vec::new(),
+                engine: Some("rust".into()),
+            },
+            Arc::new(|_, _, _, _| {}),
+        )
+        .unwrap();
+    let script = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    runtime
+        .rules(
+            json!([{
+                "id": script, "enabled": true, "match": "/python", "action": "script",
+                "adapter": "python", "key": "request",
+                "body": "def on_request(request):\n    headers = list(request['headers'])\n    headers.append({'key': 'x-python', 'value': 'yes'})\n    return {'action': 'modify', 'request': {'headers': headers, 'body': 'python body'}}\n"
+            }]),
+            1,
+        )
+        .expect("python script rules apply");
+    let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    write!(
+        client,
+        "POST http://{address}/python HTTP/1.1\r\nHost: {address}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut response = String::new();
+    client.read_to_string(&mut response).unwrap();
+    assert!(response.ends_with("origin"), "{response}");
+    let seen = origin_thread.join().unwrap();
+    assert!(seen.contains("x-python: yes"), "{seen}");
+    let mut rows = Vec::new();
+    for _ in 0..100 {
+        rows = db.query(&workspace.id, "flow", 10, 0).unwrap();
+        if !rows.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(rows.len(), 1, "expected one python flow");
+    let flow = &rows[0].payload;
+    assert_eq!(flow["trace"][0], script);
+    assert_eq!(
+        flow["requestBody"]["sha256"],
+        format!("{:x}", Sha256::digest(b"python body"))
+    );
+    runtime.stop().unwrap();
+}
+
+#[test]
 fn rust_engine_port_conflict_leaves_no_partial_state() {
     let directory = tempfile::tempdir().unwrap();
     let db = Database::open(directory.path()).unwrap();
