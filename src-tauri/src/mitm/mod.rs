@@ -278,9 +278,9 @@ async fn serve(state: Arc<State>, mut socket: TcpStream, peer: SocketAddr) {
         // Prior-knowledge cleartext HTTP/2: replay the preface and let hyper parse it.
         let io = TokioIo::new(Prefixed::new(head, socket));
         let service = service_fn(move |request| proxy_http(state.clone(), peer, request, None));
-        let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
-            .serve_connection(io, service)
-            .await;
+        let mut builder = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
+        builder.enable_connect_protocol();
+        let _ = builder.serve_connection(io, service).await;
         return;
     }
     if line.starts_with("CONNECT ") {
@@ -467,9 +467,9 @@ async fn tunnel(state: Arc<State>, socket: TcpStream, peer: SocketAddr, head: Ve
     let h2 = tls.get_ref().1.alpn_protocol() == Some(&b"h2"[..]);
     let io = TokioIo::new(tls);
     if h2 {
-        let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
-            .serve_connection(io, service)
-            .await;
+        let mut builder = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
+        builder.enable_connect_protocol();
+        let _ = builder.serve_connection(io, service).await;
     } else {
         let _ = hyper::server::conn::http1::Builder::new()
             .serve_connection(io, service)
@@ -714,6 +714,57 @@ async fn proxy_http(
     let on_upgrade = websocket.then(|| hyper::upgrade::on(&mut request));
     let method = request.method().clone();
     let original_headers = header_pairs(request.headers());
+    // HTTP/2 extended CONNECT (`:protocol`) is not relayed. Reply explicitly so
+    // clients see a real status instead of a reset stream.
+    if is_h2 {
+        if let Some(protocol) = request.extensions().get::<hyper::ext::Protocol>() {
+            let url = match &https {
+                Some(https) => format!(
+                    "{}{}",
+                    https.url_prefix,
+                    request
+                        .uri()
+                        .path_and_query()
+                        .map(|value| value.as_str())
+                        .unwrap_or("/")
+                ),
+                None => request.uri().to_string(),
+            };
+            let (host, port) = match &https {
+                Some(https) => (https.host.clone(), https.port),
+                None => (
+                    request.uri().host().unwrap_or_default().to_string(),
+                    request.uri().port_u16().unwrap_or(80),
+                ),
+            };
+            let message = if protocol.as_str().eq_ignore_ascii_case("websocket") {
+                WS_H2_MESSAGE
+            } else {
+                "HTTP/2 extended CONNECT is not relayed by the Rust capture core."
+            };
+            publish(
+                &state,
+                flow_event(
+                    &state,
+                    started_at,
+                    started,
+                    &url,
+                    method.as_str(),
+                    &version,
+                    Some(501),
+                    &original_headers,
+                    &[],
+                    None,
+                    None,
+                    Some(message),
+                    peer,
+                    (&host, port),
+                    Vec::new(),
+                ),
+            );
+            return Ok(text(501, message));
+        }
+    }
     let (url, mut host, mut port) = match &https {
         Some(https) => {
             let uri = request.uri();

@@ -821,6 +821,82 @@ async fn h2_get(
     (status, collected)
 }
 
+async fn h2_extended_connect(
+    io: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    uri: String,
+    protocol: &'static str,
+) -> (u16, Vec<u8>) {
+    let (mut client, connection) = h2::client::handshake(io).await.expect("h2 handshake");
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    client.clone().ready().await.expect("h2 ready");
+    let mut request = hyper::Request::builder()
+        .method("CONNECT")
+        .uri(uri)
+        .body(())
+        .expect("h2 connect request");
+    request
+        .extensions_mut()
+        .insert(h2::ext::Protocol::from_static(protocol));
+    let (response, _send) = client.send_request(request, true).expect("h2 send");
+    let response = response.await.expect("h2 response");
+    let status = response.status().as_u16();
+    let mut body = response.into_body();
+    let mut collected = Vec::new();
+    while let Some(chunk) = body.data().await {
+        let chunk = chunk.expect("h2 data");
+        let _ = body.flow_control().release_capacity(chunk.len());
+        collected.extend_from_slice(&chunk);
+    }
+    (status, collected)
+}
+
+#[tokio::test]
+async fn http2_extended_connect_is_rejected_and_recorded() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = Database::open(directory.path()).unwrap();
+    let workspace = db.create_workspace("h2 connect fixture").unwrap();
+    let session = session_entity(&db, &workspace.id, "h2 connect session");
+    let spool = spool_root(directory.path(), &session);
+
+    let (events, inbox) = std::sync::mpsc::sync_channel(EVENT_QUEUE);
+    let mut engine = MitmEngine::start(MitmConfig {
+        port: 0,
+        spool: spool.clone(),
+        events,
+        tls: None,
+        bypass: Vec::new(),
+        upstream_ca: None,
+        rules: None,
+    })
+    .unwrap();
+    let port = engine.port();
+    let worker = ingest(
+        db.clone(),
+        workspace.id.clone(),
+        session.clone(),
+        spool.clone(),
+        inbox,
+    );
+
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let (status, body) =
+        h2_extended_connect(tcp, "https://example.test/socket".to_string(), "websocket").await;
+    assert_eq!(status, 501);
+    assert!(String::from_utf8_lossy(&body).contains("HTTP/1.1 only"));
+
+    engine.stop().unwrap();
+    assert_eq!(worker.join().unwrap(), 1);
+    let rows = db.query(&workspace.id, "flow", 10, 0).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].payload["protocol"], "HTTP/2.0");
+    assert_eq!(rows[0].payload["status"], 501);
+    assert_eq!(rows[0].payload["url"], "https://example.test/socket");
+}
+
 #[tokio::test]
 async fn cleartext_http2_preface_is_forwarded_and_recorded() {
     let directory = tempfile::tempdir().unwrap();
