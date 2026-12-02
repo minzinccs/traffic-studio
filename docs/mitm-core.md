@@ -15,6 +15,9 @@ engine.
 - Milestone 8 adds HTTP/2 on the client leg (ALPN `h2` + cleartext prior
   knowledge), streaming WebSocket/SSE capture, and a CA download endpoint on the
   proxy listener.
+- Milestone 9 adds the native WebSocket/SSE frame viewer: captured `type:"frame"`
+  rows are paged from SQLite through `flow_frames` and rendered in the native
+  inspector (Detail / Frames / SSE).
 
 ## Module layout
 
@@ -36,6 +39,8 @@ src-tauri/src/scripts/
   hook_worker.py   Stdio worker loop executed by the Python interpreter
 src-tauri/src/capture/mod.rs
              CaptureRuntime dispatches engine = "sidecar" | "rust"
+src-tauri/src/storage/frames.rs
+             flow_frames: paged WebSocket/SSE frame reader (+ v9 partial index)
 ```
 
 `MitmEngine::start(MitmConfig)` binds `127.0.0.1:<port>` synchronously, so a port
@@ -299,6 +304,7 @@ this instead of implying all script adapters are equal.
 | WebSocket upgrades over HTTP/1.1 (framed relay + message capture) | yes |
 | WebSocket over HTTP/2 extended CONNECT | **no** — explicit `501` flow |
 | `text/event-stream` streaming with bounded event capture | yes |
+| Native frame viewer (`flow_frames`, Detail/Frames/SSE tabs) | yes — paged from SQLite, payload previews read on demand |
 | CA download endpoint (`/ca.crt`, `/ca.pem`, `/ca.der`) | yes — localhost/traffic.studio only, never recorded |
 | Ordered rule pipeline (`host-filter → hosts → block → rewrite → map → throttle → script`) | yes |
 | Rule actions: `host-filter`, `hosts`, `drop`, `mock`, `redirect`, `request/response-header`, `request/response-body`, `map-remote`, `gateway`, `mirror`, `delay` | yes |
@@ -391,6 +397,17 @@ is opened (`entity_get` + `body_read`). The capture table shows 500-row pages an
 browser explorer requests a 2000-row metadata page; neither scales with payload size.
 `entity_query`/`flow_search` keep their 200-row clamp for older callers. Cursor paging is
 also supported through `offset`/`cursor`, and the 10k-row test walks the full chain.
+
+Streaming frames are stored as `kind='flow'` entities with `type:"frame"`, so
+`flow_index` excludes them (`type IN ('flow','paused')`). They are read back with
+`flow_frames(workspaceId, flowId, limit, offset)`, which returns metadata in insertion
+order plus the optional spooled `body` reference. Database schema v9 adds a partial
+expression index on `(workspace_id, json_extract(payload,'$.flowId'))` for frame rows, so
+the per-flow query does not scan the request table. The native inspector exposes
+**Detail / Frames / SSE** tabs: they load up to 500 frames in one page, read at most 2 KiB
+per payload for the first 60 rows, and state when the list is truncated. Frames are whole
+messages capped at 1 MiB; a frame payload is never synthesized when the body was not
+spooled.
 
 ## Selecting the engine
 
