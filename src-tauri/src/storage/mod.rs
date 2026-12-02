@@ -16,6 +16,7 @@ pub mod charles;
 pub mod decode;
 pub mod environments;
 pub mod export;
+pub mod flow_index;
 pub mod har;
 pub mod import;
 pub mod retention;

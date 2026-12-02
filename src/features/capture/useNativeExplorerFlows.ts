@@ -1,21 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { isTauri } from '@tauri-apps/api/core';
 import { bridge, bridgeError } from '../../bridge';
+import type { FlowIndexRow } from '../../domain/capture';
 import type { StoredEntity } from '../../domain/workspace';
 import type { Flow } from '../../domain/types';
 import { useNativeWorkspace } from '../storage/useNativeWorkspace';
 
-const FLOW_LIMIT = 200;
+// The compact index is metadata-only, so a page can be much larger than the old
+// 200-entity payload query. The table still renders one page at a time.
+const FLOW_LIMIT = 2000;
 const SEARCH_DEBOUNCE_MS = 200;
 const REVISION_DEBOUNCE_MS = 250;
-
-function isCapturedFlow(row: StoredEntity): boolean {
-  const payload = (row.payload ?? {}) as Record<string, unknown>;
-  return (
-    (payload.source === 'native_capture' || payload.source === 'har_import') &&
-    (payload.type === 'flow' || payload.type === 'paused')
-  );
-}
 
 /** Deterministic negative id so native rows never collide with sample flow ids. */
 export function nativeFlowNumericId(entityId: string): number {
@@ -27,15 +22,45 @@ export function nativeFlowNumericId(entityId: string): number {
   return -1000000 - (Math.abs(hash) % 1000000000);
 }
 
-function formatBodySize(value: unknown): string {
-  const size =
-    typeof value === 'object' && value !== null ? Number((value as { size?: unknown }).size ?? NaN) : NaN;
+function formatSizeBytes(value: unknown): string {
+  const size = Number(value ?? NaN);
   if (!Number.isFinite(size) || size < 0) return '0 B';
   if (size >= 1048576) return `${(size / 1048576).toFixed(1)} MB`;
   if (size >= 1024) return `${(size / 1024).toFixed(1)} KB`;
   return `${Math.floor(size)} B`;
 }
 
+export function mapIndexRowToExplorerFlow(row: FlowIndexRow): Flow {
+  const rawUrl = row.url || '';
+  let host = 'unknown';
+  let path = '/';
+  let scheme: 'http' | 'https' = 'https';
+  if (rawUrl) {
+    try {
+      const parsed = new URL(rawUrl);
+      host = parsed.host || 'unknown';
+      path = `${parsed.pathname}${parsed.search}` || '/';
+      scheme = parsed.protocol === 'http:' ? 'http' : 'https';
+    } catch {
+      host = 'unknown';
+      path = rawUrl.slice(0, 256) || '/';
+    }
+  }
+  return {
+    id: nativeFlowNumericId(row.id),
+    method: row.method || '—',
+    host,
+    path,
+    status: row.status ?? 0,
+    type: row.protocol ?? row.kind,
+    duration: row.durationMs ?? 0,
+    size: formatSizeBytes(row.sizeBytes),
+    scheme,
+    app: row.app ?? undefined,
+  };
+}
+
+/** Kept for callers that still hold a full stored flow entity. */
 export function mapStoredFlowToExplorerFlow(row: StoredEntity): Flow {
   const payload = (row.payload ?? {}) as Record<string, unknown>;
   const method = typeof payload.method === 'string' && payload.method ? payload.method : '—';
@@ -65,7 +90,7 @@ export function mapStoredFlowToExplorerFlow(row: StoredEntity): Flow {
     status: Number.isFinite(status) ? status : 0,
     type: protocol ?? kind,
     duration: Number(payload.durationMs ?? 0) || 0,
-    size: formatBodySize(payload.responseBody),
+    size: formatSizeBytes((payload.responseBody as { size?: unknown } | null)?.size),
     scheme,
     app: typeof payload.app === 'string' && payload.app ? payload.app : undefined,
   };
@@ -81,7 +106,7 @@ export interface NativeExplorerFlows {
   sessionId: string;
   setSessionId: (id: string) => void;
   flows: Flow[];
-  flowEntities: StoredEntity[];
+  total: number;
   loading: boolean;
   searching: boolean;
   error: string;
@@ -94,16 +119,17 @@ export interface NativeExplorerFlows {
 }
 
 /**
- * Real native explorer data. In the desktop app this reads captured/imported
- * flows from the local SQLite repository via entity_query (list) or
- * flow_search (filtered); in the browser it stays idle so sample behavior is
- * unchanged. Native selections use negative synthetic ids and never mix with
- * sample traffic.
+ * Real native explorer data. In the desktop app this reads compact metadata
+ * from `flow_index` (search and session filters run in SQLite/FTS) and only
+ * loads a full entity when a row is opened. The browser stays idle so sample
+ * behavior is unchanged. Native selections use negative synthetic ids and
+ * never mix with sample traffic.
  */
 export function useNativeExplorerFlows(searchText: string): NativeExplorerFlows {
   const active = isTauri();
   const { workspaces, workspaceId, setWorkspaceId, createWorkspace } = useNativeWorkspace();
-  const [entities, setEntities] = useState<StoredEntity[]>([]);
+  const [flows, setFlows] = useState<Flow[]>([]);
+  const [total, setTotal] = useState(0);
   const [sessions, setSessions] = useState<StoredEntity[]>([]);
   const [sessionId, setSessionId] = useState('');
   const [loading, setLoading] = useState(false);
@@ -122,23 +148,20 @@ export function useNativeExplorerFlows(searchText: string): NativeExplorerFlows 
     if (filtered) setSearching(true);
     else setLoading(true);
     try {
-      const [flowRows, sessionRows] = await Promise.all([
-        filtered
-          ? bridge.command('flow_search', {
-              workspaceId,
-              query: query.slice(0, 256),
-              sessionId: sessionId || null,
-              limit: FLOW_LIMIT,
-            })
-          : bridge.command('entity_query', { workspaceId, kind: 'flow', limit: FLOW_LIMIT, offset: 0 }),
-        bridge.command('entity_query', { workspaceId, kind: 'session', limit: FLOW_LIMIT, offset: 0 }),
+      const [page, sessionRows] = await Promise.all([
+        bridge.command('flow_index', {
+          workspaceId,
+          query: filtered ? query.slice(0, 256) : null,
+          sessionId: sessionId || null,
+          limit: FLOW_LIMIT,
+          offset: 0,
+          cursor: null,
+        }),
+        bridge.command('entity_query', { workspaceId, kind: 'session', limit: 200, offset: 0 }),
       ]);
       if (ticket !== generation.current) return;
-      const captured = flowRows.filter(isCapturedFlow);
-      const inSession = sessionId
-        ? captured.filter((row) => String((row.payload as Record<string, unknown>).sessionId ?? '') === sessionId)
-        : captured;
-      setEntities(inSession);
+      setFlows(page.rows.map(mapIndexRowToExplorerFlow));
+      setTotal(page.total);
       setSessions(sessionRows);
       setSessionId((current) =>
         current && sessionRows.some((row) => row.id === current) ? current : '',
@@ -146,7 +169,8 @@ export function useNativeExplorerFlows(searchText: string): NativeExplorerFlows 
       setError('');
     } catch (cause) {
       if (ticket === generation.current) {
-        setEntities([]);
+        setFlows([]);
+        setTotal(0);
         setError(bridgeError(cause).message);
       }
     } finally {
@@ -160,7 +184,8 @@ export function useNativeExplorerFlows(searchText: string): NativeExplorerFlows 
   useEffect(() => {
     if (!active || !workspaceId) {
       generation.current++;
-      setEntities([]);
+      setFlows([]);
+      setTotal(0);
       setSessions([]);
       setSessionId('');
       setLoading(false);
@@ -223,8 +248,8 @@ export function useNativeExplorerFlows(searchText: string): NativeExplorerFlows 
     sessions,
     sessionId,
     setSessionId,
-    flows: entities.map(mapStoredFlowToExplorerFlow),
-    flowEntities: entities,
+    flows,
+    total,
     loading,
     searching,
     error,

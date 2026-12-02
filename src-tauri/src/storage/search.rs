@@ -74,7 +74,7 @@ pub(crate) fn delete_flow_search(
     Ok(())
 }
 
-fn fts_match_expression(query: &str) -> Option<String> {
+pub(crate) fn fts_match_expression(query: &str) -> Option<String> {
     let mut tokens = Vec::new();
     for raw in query.split_whitespace().take(10) {
         let cleaned: String = raw
@@ -93,7 +93,7 @@ fn fts_match_expression(query: &str) -> Option<String> {
     Some(tokens.join(" AND "))
 }
 
-fn escape_like(value: &str) -> String {
+pub(crate) fn escape_like(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for c in value.chars().take(256) {
         if matches!(c, '%' | '_' | '\\') {

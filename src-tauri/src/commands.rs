@@ -555,6 +555,25 @@ pub fn flow_search(
     })
 }
 #[tauri::command(async)]
+pub fn flow_index(
+    db: State<'_, Database>,
+    workspace_id: String,
+    query: Option<String>,
+    session_id: Option<String>,
+    limit: u32,
+    offset: Option<u32>,
+    cursor: Option<String>,
+) -> ApiResult<crate::storage::flow_index::FlowIndexPage> {
+    db.flow_index(crate::storage::flow_index::FlowIndexInput {
+        workspace_id,
+        query,
+        session_id,
+        limit,
+        offset: offset.unwrap_or(0),
+        cursor,
+    })
+}
+#[tauri::command(async)]
 pub fn active_rules(
     db: State<'_, Database>,
     workspace_id: String,

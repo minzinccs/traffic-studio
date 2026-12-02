@@ -91,6 +91,7 @@ fn main() {
             commands::stream_send,
             commands::analytics_query,
             commands::flow_search,
+            commands::flow_index,
             commands::breakpoint_decide,
             commands::entity_batch,
             commands::rules_apply,
