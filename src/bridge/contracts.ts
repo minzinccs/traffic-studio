@@ -55,7 +55,7 @@ export type CommandMap = {
   rules_apply:{args:{workspaceId:string;id:string;expectedRevision:number};result:void};
   active_rules:{args:{workspaceId:string};result:{id:string;revision:number}|null};
   capture_status:{args:undefined;result:import('../domain/capture').CaptureStatus};
-  capture_start:{args:{input:{workspaceId:string;name:string;port:number;certificateId:string;upstreamCaPem?:string;mode?:'regular'|'reverse'|'upstream';target?:string|null;sslIntercept?:boolean}};result:import('../domain/capture').CaptureStatus};
+  capture_start:{args:{input:{workspaceId:string;name:string;port:number;certificateId:string;upstreamCaPem?:string;mode?:'regular'|'reverse'|'upstream';target?:string|null;sslIntercept?:boolean;sslBypass?:string[];engine?:import('../domain/capture').CaptureEngine}};result:import('../domain/capture').CaptureStatus};
   capture_stop:{args:undefined;result:void};
   windows_proxy_recovery:{args:undefined;result:ProxyRecovery};
   windows_proxy_apply:{args:{port:number;acknowledged:boolean};result:ProxyRecovery};
