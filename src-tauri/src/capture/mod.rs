@@ -54,8 +54,8 @@ pub struct CaptureStatus {
 type Acknowledgements =
     Arc<Mutex<std::collections::HashMap<String, std::sync::mpsc::Sender<bool>>>>;
 type Emit = Arc<dyn Fn(&str, &str, &str, i64) + Send + Sync>;
-const RUST_STATUS_MESSAGE: &str = "Rust core v0: loopback HTTP forwarding only. HTTPS is tunnelled via CONNECT and not intercepted, so no HTTPS flows are recorded.";
-const RUST_INTERCEPT_MESSAGE: &str = "Rust core: loopback HTTP forwarding with HTTPS interception through the selected CA. Bypassed hosts and failed handshakes stay opaque tunnels and record no flow.";
+const RUST_STATUS_MESSAGE: &str = "Rust core v0: loopback HTTP/1.1 and HTTP/2 forwarding only. HTTPS is tunnelled via CONNECT and not intercepted, so no HTTPS flows are recorded.";
+const RUST_INTERCEPT_MESSAGE: &str = "Rust core: loopback HTTP/1.1 + HTTP/2 forwarding with HTTPS interception through the selected CA. WebSocket and SSE streams are relayed and captured. Bypassed hosts and failed handshakes stay opaque tunnels and record no flow.";
 enum Engine {
     Sidecar {
         child: Child,
@@ -889,7 +889,16 @@ impl Database {
         for (body_id, hash, size) in refs {
             tx.execute("INSERT INTO blobs(workspace_id,id,sha256,size,mime_type,created_at) VALUES(?1,?2,?3,?4,'application/octet-stream',?5)",params![workspace,body_id,hash,size as i64,now()])?;
         }
-        tx.execute("INSERT INTO entities(workspace_id,id,kind,name,schema_version,revision,payload,updated_at) VALUES(?1,?2,'flow',?3,1,1,?4,?5) ON CONFLICT(workspace_id,id) DO UPDATE SET revision=entities.revision+1,payload=excluded.payload,updated_at=excluded.updated_at",params![workspace,id,if event["type"]=="frame"{"WebSocket frame"}else{"Captured request"},payload,now()])?;
+        let name = if event["type"] == "frame" {
+            if event["stream"] == "sse" {
+                "SSE event"
+            } else {
+                "WebSocket frame"
+            }
+        } else {
+            "Captured request"
+        };
+        tx.execute("INSERT INTO entities(workspace_id,id,kind,name,schema_version,revision,payload,updated_at) VALUES(?1,?2,'flow',?3,1,1,?4,?5) ON CONFLICT(workspace_id,id) DO UPDATE SET revision=entities.revision+1,payload=excluded.payload,updated_at=excluded.updated_at",params![workspace,id,name,payload,now()])?;
         crate::storage::search::upsert_flow_search(&tx, workspace, &id, event)?;
         let revision = tx.query_row(
             "SELECT revision FROM entities WHERE workspace_id=?1 AND id=?2",

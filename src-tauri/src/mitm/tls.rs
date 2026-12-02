@@ -65,7 +65,6 @@ impl CertCache {
     }
 
     /// The CA backing this cache, so callers can present it to clients.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn ca(&self) -> &Arc<MitmCa> {
         &self.ca
     }
@@ -211,7 +210,10 @@ fn build_config(ca: &MitmCa, name: &str) -> ApiResult<ServerConfig> {
                 "The intercepted TLS certificate chain was rejected by rustls.",
             )
         })?;
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    // Advertise HTTP/2 first: modern clients negotiate h2, and hyper serves both
+    // protocols through the same request pipeline. Clients without h2 fall back
+    // to HTTP/1.1 without any behaviour change.
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(config)
 }
 

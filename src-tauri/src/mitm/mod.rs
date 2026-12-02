@@ -11,16 +11,23 @@
 //! local CA cannot sign, or a client that turns out not to speak TLS falls back to
 //! the opaque byte tunnel with every byte already read replayed upstream. Bypassed,
 //! failed and plain tunnelled connections record no flow, so no synthetic data is
-//! ever reported. HTTP/2 is not supported: intercepted streams are limited to
-//! `http/1.1` through ALPN, and a cleartext HTTP/2 preface is rejected. Captured
-//! HTTP flows are spooled to disk and handed to the database through the same
-//! event contract the Python sidecar uses.
+//! ever reported. Intercepted streams negotiate `h2` or `http/1.1` through ALPN and
+//! a cleartext HTTP/2 preface is served with the same pipeline. WebSocket upgrades
+//! and `text/event-stream` responses are relayed without buffering the whole stream.
+//! The active CA is also downloadable from the listener at
+//! `http://traffic.studio/ca.crt` (PEM) or `/ca.der`. Captured flows are spooled to
+//! disk and handed to the database through the same event contract the Python
+//! sidecar uses.
 use crate::domain::{now, ApiError, ApiResult};
 use bytes::Bytes;
-use futures_util::StreamExt;
-use http_body_util::{BodyExt, Full, Limited};
-use hyper::{body::Incoming, service::service_fn, HeaderMap, Request, Response};
-use hyper_util::rt::TokioIo;
+use futures_util::{SinkExt, StreamExt};
+use http_body_util::{combinators::BoxBody, BodyExt, Full, Limited, StreamBody};
+use hyper::{
+    body::{Frame, Incoming},
+    service::service_fn,
+    HeaderMap, Request, Response, Version,
+};
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -39,6 +46,7 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{TcpListener, TcpStream},
+    sync::mpsc,
 };
 mod bypass;
 mod ca;
@@ -67,18 +75,27 @@ const HEAD_LIMIT: usize = 64 * 1024;
 const HELLO_LIMIT: usize = 64 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
+/// WebSocket messages are relayed whole; this caps the memory a peer can pin.
+const WS_MAX_MESSAGE: usize = 1024 * 1024;
+/// SSE capture stops recording individual events after this many per stream.
+const SSE_EVENT_LIMIT: usize = 10_000;
+/// Largest single SSE event buffered before it is recorded.
+const SSE_EVENT_MAX: usize = 1024 * 1024;
 /// Bounded event queue; overflow is reported through `droppedEvents`.
 pub const EVENT_QUEUE: usize = 128;
 const ORIGIN_FORM_MESSAGE: &str = "Origin-form requests are not proxied. Point the client at this port as an HTTP proxy so requests arrive in absolute-form (http://host/path).";
 const DECRYPTED_TARGET_MESSAGE: &str = "Decrypted HTTPS requests must use origin-form targets (for example GET /path?query) instead of absolute-form URLs.";
-const TLS_MESSAGE: &str = "This port is the Traffic Studio capture proxy, not an HTTPS origin. HTTPS clients must send CONNECT; raw TLS on the listener port is rejected. CONNECT is intercepted only when the local CA is configured, and HTTP/2 is not supported.";
+const TLS_MESSAGE: &str = "This port is the Traffic Studio capture proxy, not an HTTPS origin. HTTPS clients must send CONNECT; raw TLS on the listener port is rejected. CONNECT is intercepted only when the local CA is configured.";
+const WS_H2_MESSAGE: &str = "WebSocket upgrades are supported over HTTP/1.1 only; HTTP/2 extended CONNECT is not relayed by the Rust capture core.";
+/// A response body that may be fully buffered or streamed (SSE).
+type ProxyBody = BoxBody<Bytes, io::Error>;
 /// Configuration for a single loopback listener.
 pub struct MitmConfig {
     pub port: u16,
     pub spool: PathBuf,
     pub events: SyncSender<Value>,
     /// Per-host leaf certificate cache. `Some` terminates CONNECT with TLS so the
-    /// decrypted HTTP/1.1 exchange can be recorded; `None` keeps every tunnel opaque.
+    /// decrypted HTTP exchange can be recorded; `None` keeps every tunnel opaque.
     pub tls: Option<Arc<tls::CertCache>>,
     /// Host patterns that always stay opaque tunnels, even with TLS interception on.
     pub bypass: Vec<String>,
@@ -233,7 +250,8 @@ fn run(
     });
     healthy.store(false, Ordering::Release);
 }
-/// Split one client connection into a CONNECT tunnel, a 400 reply or HTTP/1.1 proxying.
+/// Split one client connection into a CONNECT tunnel, the CA download, an HTTP/2
+/// prior-knowledge connection or HTTP/1.1 proxying.
 async fn serve(state: Arc<State>, mut socket: TcpStream, peer: SocketAddr) {
     let mut first = [0u8; 1];
     match tokio::time::timeout(HEAD_TIMEOUT, socket.peek(&mut first)).await {
@@ -248,18 +266,21 @@ async fn serve(state: Arc<State>, mut socket: TcpStream, peer: SocketAddr) {
         reply(socket, 400, "Malformed or oversized HTTP request head.").await;
         return;
     };
+    if maybe_ca_request(&state, &head, &mut socket).await {
+        return;
+    }
     let line_end = head
         .windows(2)
         .position(|window| window == b"\r\n")
         .unwrap_or(head.len());
     let line = String::from_utf8_lossy(&head[..line_end]).to_string();
     if line.starts_with("PRI * HTTP/2") {
-        reply(
-            socket,
-            400,
-            "HTTP/2 is not supported by the Rust capture core; send HTTP/1.1 proxy requests.",
-        )
-        .await;
+        // Prior-knowledge cleartext HTTP/2: replay the preface and let hyper parse it.
+        let io = TokioIo::new(Prefixed::new(head, socket));
+        let service = service_fn(move |request| proxy_http(state.clone(), peer, request, None));
+        let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+            .serve_connection(io, service)
+            .await;
         return;
     }
     if line.starts_with("CONNECT ") {
@@ -284,6 +305,7 @@ async fn serve(state: Arc<State>, mut socket: TcpStream, peer: SocketAddr) {
     let service = service_fn(move |request| proxy_http(state.clone(), peer, request, None));
     let _ = hyper::server::conn::http1::Builder::new()
         .serve_connection(io, service)
+        .with_upgrades()
         .await;
 }
 /// Bytes already consumed while classifying the connection, replayed to hyper.
@@ -442,9 +464,18 @@ async fn tunnel(state: Arc<State>, socket: TcpStream, peer: SocketAddr, head: Ve
     };
     let service =
         service_fn(move |request| proxy_http(state.clone(), peer, request, Some(https.clone())));
-    let _ = hyper::server::conn::http1::Builder::new()
-        .serve_connection(TokioIo::new(tls), service)
-        .await;
+    let h2 = tls.get_ref().1.alpn_protocol() == Some(&b"h2"[..]);
+    let io = TokioIo::new(tls);
+    if h2 {
+        let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+            .serve_connection(io, service)
+            .await;
+    } else {
+        let _ = hyper::server::conn::http1::Builder::new()
+            .serve_connection(io, service)
+            .with_upgrades()
+            .await;
+    }
 }
 
 /// Dial the CONNECT authority with the upstream timeout.
@@ -540,6 +571,10 @@ fn split_authority(target: &str) -> Option<(&str, u16)> {
     Some((host, port))
 }
 async fn reply(mut socket: TcpStream, status: u16, message: &str) {
+    reply_status(&mut socket, status, message).await;
+    let _ = socket.shutdown().await;
+}
+async fn reply_status(socket: &mut TcpStream, status: u16, message: &str) {
     let reason = hyper::StatusCode::from_u16(status)
         .ok()
         .and_then(|code| code.canonical_reason())
@@ -551,15 +586,113 @@ async fn reply(mut socket: TcpStream, status: u16, message: &str) {
     );
     let _ = socket.write_all(head.as_bytes()).await;
     let _ = socket.write_all(body).await;
-    let _ = socket.shutdown().await;
 }
-fn text(status: u16, message: &str) -> Response<Full<Bytes>> {
+/// Serve the active root CA directly from the listener.
+///
+/// `http://traffic.studio/ca.crt` and `/ca.pem` return the PEM certificate,
+/// `/ca.der` returns DER. Direct requests to the loopback listener are accepted
+/// too (`Host: localhost` or `127.0.0.1`). These requests are never recorded.
+/// Returns true when the request was answered.
+async fn maybe_ca_request(state: &State, head: &[u8], socket: &mut TcpStream) -> bool {
+    let end = head
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map(|position| position + 4)
+        .unwrap_or(head.len());
+    let request = String::from_utf8_lossy(&head[..end]);
+    let mut lines = request.split("\r\n");
+    let Some(request_line) = lines.next() else {
+        return false;
+    };
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("");
+    if method != "GET" && method != "HEAD" {
+        return false;
+    }
+    let (host, path) = if let Some(rest) = target.strip_prefix("http://") {
+        let (authority, path) = match rest.find('/') {
+            Some(index) => (&rest[..index], &rest[index..]),
+            None => (rest, "/"),
+        };
+        let host = authority.split(':').next().unwrap_or(authority);
+        (host.to_ascii_lowercase(), path.to_string())
+    } else if target.starts_with('/') {
+        let host = lines
+            .find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                key.eq_ignore_ascii_case("host")
+                    .then(|| value.trim().to_ascii_lowercase())
+            })
+            .map(|host| host.split(':').next().unwrap_or(host.as_str()).to_string())
+            .unwrap_or_default();
+        (host, target.to_string())
+    } else {
+        return false;
+    };
+    if !matches!(host.as_str(), "traffic.studio" | "localhost" | "127.0.0.1") {
+        return false;
+    }
+    let (body, content_type, filename) = match path.as_str() {
+        "/ca.crt" | "/ca.pem" | "/traffic-studio-ca.crt" => {
+            let Some(cache) = state.tls.as_ref() else {
+                reply_status(
+                    socket,
+                    404,
+                    "TLS interception is not enabled, so no local CA is active.",
+                )
+                .await;
+                let _ = socket.shutdown().await;
+                return true;
+            };
+            (
+                cache.ca().cert_pem().as_bytes().to_vec(),
+                "application/x-pem-file",
+                "traffic-studio-ca.crt",
+            )
+        }
+        "/ca.der" | "/traffic-studio-ca.der" => {
+            let Some(cache) = state.tls.as_ref() else {
+                reply_status(
+                    socket,
+                    404,
+                    "TLS interception is not enabled, so no local CA is active.",
+                )
+                .await;
+                let _ = socket.shutdown().await;
+                return true;
+            };
+            (
+                cache.ca().cert_der().to_vec(),
+                "application/pkix-cert",
+                "traffic-studio-ca.der",
+            )
+        }
+        _ => return false,
+    };
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nContent-Disposition: attachment; filename=\"{filename}\"\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = socket.write_all(head.as_bytes()).await;
+    if method == "GET" {
+        let _ = socket.write_all(&body).await;
+    }
+    let _ = socket.shutdown().await;
+    true
+}
+fn full_body(bytes: impl Into<Bytes>) -> ProxyBody {
+    Full::new(bytes.into())
+        .map_err(|never| io::Error::other(never))
+        .boxed()
+}
+fn text(status: u16, message: &str) -> Response<ProxyBody> {
     Response::builder()
         .status(status)
         .header("content-type", "text/plain; charset=utf-8")
         .header("connection", "close")
-        .body(Full::new(Bytes::from(message.to_string())))
-        .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())))
+        .body(full_body(message.to_string()))
+        .unwrap_or_else(|_| Response::new(full_body(Bytes::new())))
 }
 /// Forward one proxied request through the rule pipeline and record the flow.
 ///
@@ -570,19 +703,37 @@ fn text(status: u16, message: &str) -> Response<Full<Bytes>> {
 async fn proxy_http(
     state: Arc<State>,
     peer: SocketAddr,
-    request: Request<Incoming>,
+    mut request: Request<Incoming>,
     https: Option<Arc<HttpsTarget>>,
-) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
+) -> Result<Response<ProxyBody>, std::convert::Infallible> {
     let started = Instant::now();
     let started_at = now();
     let version = format!("{:?}", request.version());
+    let is_h2 = request.version() == Version::HTTP_2;
+    let websocket = is_websocket_upgrade(&request);
+    let on_upgrade = websocket.then(|| hyper::upgrade::on(&mut request));
     let method = request.method().clone();
     let original_headers = header_pairs(request.headers());
     let (url, mut host, mut port) = match &https {
         Some(https) => {
             let uri = request.uri();
-            if uri.scheme().is_some() || uri.authority().is_some() || !uri.path().starts_with('/') {
+            // HTTP/1.1 decrypted requests are origin-form. HTTP/2 clients send
+            // `:scheme`/`:authority`, which hyper folds into an absolute URI; accept
+            // it only when it still names the CONNECT authority.
+            if !uri.path().starts_with('/') {
                 return Ok(text(400, DECRYPTED_TARGET_MESSAGE));
+            }
+            if let Some(scheme) = uri.scheme_str() {
+                if !scheme.eq_ignore_ascii_case("https") {
+                    return Ok(text(400, DECRYPTED_TARGET_MESSAGE));
+                }
+            }
+            if let Some(authority) = uri.authority() {
+                let host_matches = authority.host().eq_ignore_ascii_case(&https.host);
+                let port_matches = authority.port_u16().map_or(true, |port| port == https.port);
+                if !host_matches || !port_matches {
+                    return Ok(text(400, DECRYPTED_TARGET_MESSAGE));
+                }
             }
             let path = uri
                 .path_and_query()
@@ -621,7 +772,8 @@ async fn proxy_http(
             ))
         }
     };
-    let mut outgoing = HookRequest::from_parts(method.as_str(), &url, original_headers, &body);
+    let mut outgoing =
+        HookRequest::from_parts(method.as_str(), &url, original_headers.clone(), &body);
     let pipeline = state.rules.snapshot();
     let mut trace = Vec::new();
     let mut synthetic = match pipeline
@@ -661,6 +813,47 @@ async fn proxy_http(
         port = target.1;
     }
     sync_host_header(&mut outgoing);
+    if let Some(on_upgrade) = on_upgrade {
+        if is_h2 {
+            let mut event = flow_event(
+                &state,
+                started_at,
+                started,
+                &outgoing.url,
+                &outgoing.method,
+                &version,
+                Some(501),
+                &outgoing.headers,
+                &[],
+                spool_body(&state.spool, &outgoing.body_bytes(), MAX_BODY)
+                    .ok()
+                    .flatten(),
+                None,
+                Some(WS_H2_MESSAGE),
+                peer,
+                (&host, port),
+                trace,
+            );
+            event["tunnel"] = json!("websocket");
+            publish(&state, event);
+            return Ok(text(501, WS_H2_MESSAGE));
+        }
+        if synthetic.is_none() {
+            return Ok(websocket_proxy(
+                state,
+                peer,
+                on_upgrade,
+                outgoing,
+                original_headers,
+                version,
+                started_at,
+                started,
+                (host, port),
+                trace,
+            )
+            .await);
+        }
+    }
     if synthetic.is_none() {
         let Ok(method) = reqwest::Method::from_bytes(outgoing.method.as_bytes()) else {
             publish(
@@ -745,6 +938,23 @@ async fn proxy_http(
         };
         let status = response.status().as_u16();
         let response_headers = header_pairs(response.headers());
+        if is_event_stream(&response_headers) {
+            return Ok(sse_proxy(
+                state,
+                peer,
+                pipeline.clone(),
+                outgoing,
+                response,
+                status,
+                response_headers,
+                version,
+                started_at,
+                started,
+                (host, port),
+                trace,
+            )
+            .await);
+        }
         let response_body = match read_response_body(response).await {
             Ok(bytes) => bytes,
             Err(()) => {
@@ -873,8 +1083,577 @@ async fn proxy_http(
         builder = builder.header(&header.key, &header.value);
     }
     Ok(builder
-        .body(Full::new(Bytes::from(response_body)))
+        .body(full_body(response_body))
         .unwrap_or_else(|_| text(502, "Upstream response could not be relayed.")))
+}
+/// True when the request asks to switch protocols to WebSocket.
+fn is_websocket_upgrade(request: &Request<Incoming>) -> bool {
+    let upgrade = request
+        .headers()
+        .get(hyper::header::UPGRADE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value
+                .split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case("websocket"))
+        });
+    let connection = request
+        .headers()
+        .get(hyper::header::CONNECTION)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value
+                .split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case("upgrade"))
+        });
+    upgrade && connection && request.headers().contains_key("sec-websocket-key")
+}
+fn is_event_stream(headers: &[HookHeader]) -> bool {
+    headers.iter().any(|header| {
+        header.key.eq_ignore_ascii_case("content-type")
+            && header
+                .value
+                .trim_start()
+                .to_ascii_lowercase()
+                .starts_with("text/event-stream")
+    })
+}
+/// Map a proxied HTTP URL to the equivalent WebSocket URL.
+fn websocket_url(url: &str) -> Option<String> {
+    if let Some(rest) = url.strip_prefix("https://") {
+        Some(format!("wss://{rest}"))
+    } else if let Some(rest) = url.strip_prefix("http://") {
+        Some(format!("ws://{rest}"))
+    } else if url.starts_with("wss://") || url.starts_with("ws://") {
+        Some(url.to_string())
+    } else {
+        None
+    }
+}
+/// Headers that are re-created by the upstream WebSocket handshake and must not be
+/// duplicated from the client request.
+fn is_ws_forward_header(name: &str) -> bool {
+    !matches!(
+        name.to_ascii_lowercase().as_str(),
+        "host"
+            | "connection"
+            | "upgrade"
+            | "sec-websocket-key"
+            | "sec-websocket-version"
+            | "sec-websocket-extensions"
+            | "content-length"
+            | "transfer-encoding"
+            | "te"
+            | "trailer"
+            | "proxy-connection"
+    )
+}
+/// Relay a client WebSocket upgrade to the upstream and record every message.
+#[allow(clippy::too_many_arguments)]
+async fn websocket_proxy(
+    state: Arc<State>,
+    peer: SocketAddr,
+    on_upgrade: hyper::upgrade::OnUpgrade,
+    outgoing: HookRequest,
+    client_headers: Vec<HookHeader>,
+    protocol: String,
+    started_at: i64,
+    started: Instant,
+    server: (String, u16),
+    trace: Vec<String>,
+) -> Response<ProxyBody> {
+    let Some(client_key) = client_headers
+        .iter()
+        .find(|header| header.key.eq_ignore_ascii_case("sec-websocket-key"))
+        .map(|header| header.value.clone())
+    else {
+        return text(400, "WebSocket upgrade is missing Sec-WebSocket-Key.");
+    };
+    let Some(upstream_url) = websocket_url(&outgoing.url) else {
+        return text(
+            400,
+            "WebSocket upgrades require an http:// or https:// target.",
+        );
+    };
+    // `tungstenite` validates an explicit request and rejects it unless every
+    // mandatory handshake header is present. Derive them from the client and the
+    // upstream target instead of forwarding the originals verbatim.
+    let Some(authority) = upstream_url
+        .parse::<hyper::Uri>()
+        .ok()
+        .and_then(|uri| uri.authority().map(|authority| authority.to_string()))
+    else {
+        return text(400, "WebSocket upstream target has no authority.");
+    };
+    let mut builder = Request::builder()
+        .method("GET")
+        .uri(&upstream_url)
+        .header("host", authority)
+        .header("connection", "Upgrade")
+        .header("upgrade", "websocket")
+        .header("sec-websocket-version", "13")
+        .header("sec-websocket-key", &client_key);
+    for header in &outgoing.headers {
+        if is_ws_forward_header(&header.key) {
+            builder = builder.header(&header.key, &header.value);
+        }
+    }
+    let Ok(upstream_request) = builder.body(()) else {
+        return text(400, "WebSocket handshake headers could not be rebuilt.");
+    };
+    let (upstream_stream, upstream_response) = match tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        tokio_tungstenite::connect_async(upstream_request),
+    )
+    .await
+    {
+        Ok(Ok(pair)) => pair,
+        _ => {
+            publish(
+                &state,
+                flow_event(
+                    &state,
+                    started_at,
+                    started,
+                    &outgoing.url,
+                    &outgoing.method,
+                    &protocol,
+                    None,
+                    &outgoing.headers,
+                    &[],
+                    spool_body(&state.spool, &outgoing.body_bytes(), MAX_BODY)
+                        .ok()
+                        .flatten(),
+                    None,
+                    Some("WebSocket upstream handshake failed"),
+                    peer,
+                    (&server.0, server.1),
+                    trace,
+                ),
+            );
+            return text(502, "WebSocket upstream handshake failed.");
+        }
+    };
+    let accept =
+        tokio_tungstenite::tungstenite::handshake::derive_accept_key(client_key.as_bytes());
+    let mut response_headers = header_pairs(upstream_response.headers());
+    // The proxy terminates the handshake, so its accept value must be derived from
+    // the client key. Extensions negotiated with the upstream are not forwarded.
+    response_headers.retain(|header| {
+        !header.key.eq_ignore_ascii_case("sec-websocket-accept")
+            && !header.key.eq_ignore_ascii_case("sec-websocket-extensions")
+    });
+    response_headers.push(HookHeader {
+        key: "upgrade".into(),
+        value: "websocket".into(),
+    });
+    response_headers.push(HookHeader {
+        key: "connection".into(),
+        value: "Upgrade".into(),
+    });
+    response_headers.push(HookHeader {
+        key: "sec-websocket-accept".into(),
+        value: accept.clone(),
+    });
+    let mut event = flow_event(
+        &state,
+        started_at,
+        started,
+        &outgoing.url,
+        &outgoing.method,
+        &protocol,
+        Some(101),
+        &outgoing.headers,
+        &response_headers,
+        spool_body(&state.spool, &outgoing.body_bytes(), MAX_BODY)
+            .ok()
+            .flatten(),
+        None,
+        None,
+        peer,
+        (&server.0, server.1),
+        trace,
+    );
+    event["tunnel"] = json!("websocket");
+    let flow_id = event["id"].as_str().unwrap_or_default().to_string();
+    publish(&state, event);
+    tokio::spawn(async move {
+        let Ok(upgraded) = on_upgrade.await else {
+            return;
+        };
+        let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+            .max_message_size(Some(WS_MAX_MESSAGE))
+            .max_frame_size(Some(WS_MAX_MESSAGE));
+        let client = tokio_tungstenite::WebSocketStream::from_raw_socket(
+            TokioIo::new(upgraded),
+            tokio_tungstenite::tungstenite::protocol::Role::Server,
+            Some(config),
+        )
+        .await;
+        relay_websocket(state, flow_id, client, upstream_stream).await;
+    });
+    let mut response = Response::builder()
+        .status(101)
+        .header("upgrade", "websocket")
+        .header("connection", "Upgrade")
+        .header("sec-websocket-accept", accept);
+    if let Some(subprotocol) = response_headers
+        .iter()
+        .find(|header| header.key.eq_ignore_ascii_case("sec-websocket-protocol"))
+    {
+        response = response.header("sec-websocket-protocol", &subprotocol.value);
+    }
+    response
+        .body(full_body(Bytes::new()))
+        .unwrap_or_else(|_| text(502, "WebSocket upgrade could not be relayed."))
+}
+async fn relay_websocket<C, U>(
+    state: Arc<State>,
+    flow_id: String,
+    client: tokio_tungstenite::WebSocketStream<C>,
+    upstream: tokio_tungstenite::WebSocketStream<U>,
+) where
+    C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    U: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (client_sink, client_stream) = client.split();
+    let (upstream_sink, upstream_stream) = upstream.split();
+    let to_upstream = relay_direction(
+        state.clone(),
+        flow_id.clone(),
+        "request",
+        client_stream,
+        upstream_sink,
+    );
+    let to_client = relay_direction(state, flow_id, "response", upstream_stream, client_sink);
+    let _ = tokio::join!(to_upstream, to_client);
+}
+async fn relay_direction<S, K>(
+    state: Arc<State>,
+    flow_id: String,
+    direction: &'static str,
+    mut incoming: S,
+    mut outgoing: K,
+) where
+    S: futures_util::Stream<
+            Item = Result<
+                tokio_tungstenite::tungstenite::Message,
+                tokio_tungstenite::tungstenite::Error,
+            >,
+        > + Unpin,
+    K: futures_util::Sink<
+            tokio_tungstenite::tungstenite::Message,
+            Error = tokio_tungstenite::tungstenite::Error,
+        > + Unpin,
+{
+    while let Some(item) = incoming.next().await {
+        let Ok(message) = item else {
+            break;
+        };
+        record_frame(&state, &flow_id, direction, &message);
+        if outgoing.send(message).await.is_err() {
+            break;
+        }
+    }
+    let _ = outgoing.close().await;
+}
+fn record_frame(
+    state: &State,
+    flow_id: &str,
+    direction: &str,
+    message: &tokio_tungstenite::tungstenite::Message,
+) {
+    use tokio_tungstenite::tungstenite::Message;
+    let (opcode, data) = match message {
+        Message::Text(text) => (1u8, text.as_str().as_bytes().to_vec()),
+        Message::Binary(bytes) => (2, bytes.to_vec()),
+        Message::Ping(bytes) => (9, bytes.to_vec()),
+        Message::Pong(bytes) => (10, bytes.to_vec()),
+        Message::Close(frame) => (
+            8,
+            frame
+                .as_ref()
+                .map(|frame| frame.reason.as_str().as_bytes().to_vec())
+                .unwrap_or_default(),
+        ),
+        Message::Frame(_) => return,
+    };
+    let body = spool_body(&state.spool, &data, MAX_BODY).ok().flatten();
+    let mut event = json!({
+        "type": "frame",
+        "id": uuid::Uuid::new_v4().to_string(),
+        "flowId": flow_id,
+        "direction": direction,
+        "opcode": opcode,
+        "timestamp": now(),
+        "stream": "websocket",
+    });
+    if let Some(body) = body {
+        event["body"] = body;
+    }
+    publish(state, event);
+}
+/// One parsed server-sent event, ready to be spooled.
+struct SseEvent {
+    event: String,
+    id: String,
+    data: Vec<u8>,
+}
+/// Incremental, bounded SSE parser. It never buffers more than one event.
+#[derive(Default)]
+struct SseCapture {
+    buffer: Vec<u8>,
+    data: Vec<String>,
+    event: String,
+    id: String,
+    size: usize,
+    seen: usize,
+}
+impl SseCapture {
+    fn push(&mut self, bytes: &[u8]) -> Vec<SseEvent> {
+        let mut output = Vec::new();
+        for byte in bytes {
+            if *byte == b'\n' {
+                let mut line = std::mem::take(&mut self.buffer);
+                if line.last() == Some(&b'\r') {
+                    line.pop();
+                }
+                self.handle_line(&line, &mut output);
+            } else {
+                self.buffer.push(*byte);
+                if self.buffer.len() > SSE_EVENT_MAX {
+                    self.buffer.clear();
+                    self.data.clear();
+                    self.size = 0;
+                }
+            }
+        }
+        output
+    }
+    fn finish(&mut self) -> Vec<SseEvent> {
+        let mut output = Vec::new();
+        if !self.buffer.is_empty() {
+            let mut line = std::mem::take(&mut self.buffer);
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            self.handle_line(&line, &mut output);
+        }
+        self.dispatch(&mut output);
+        output
+    }
+    fn handle_line(&mut self, line: &[u8], output: &mut Vec<SseEvent>) {
+        if line.is_empty() {
+            self.dispatch(output);
+            return;
+        }
+        if line[0] == b':' {
+            return;
+        }
+        let text = String::from_utf8_lossy(line);
+        let (field, value) = match text.split_once(':') {
+            Some((field, value)) => (field, value.strip_prefix(' ').unwrap_or(value)),
+            None => (text.as_ref(), ""),
+        };
+        match field {
+            "event" => self.event = value.to_string(),
+            "data" => {
+                self.size += value.len();
+                self.data.push(value.to_string());
+            }
+            "id" => self.id = value.to_string(),
+            _ => {}
+        }
+        if self.size > SSE_EVENT_MAX {
+            self.buffer.clear();
+            self.data.clear();
+            self.size = 0;
+        }
+    }
+    fn dispatch(&mut self, output: &mut Vec<SseEvent>) {
+        if self.data.is_empty() {
+            self.event.clear();
+            self.id.clear();
+            return;
+        }
+        if self.seen < SSE_EVENT_LIMIT {
+            output.push(SseEvent {
+                event: std::mem::take(&mut self.event),
+                id: std::mem::take(&mut self.id),
+                data: self.data.join("\n").into_bytes(),
+            });
+        }
+        self.seen += 1;
+        self.data.clear();
+        self.size = 0;
+        self.event.clear();
+        self.id.clear();
+    }
+}
+fn publish_sse(state: &State, flow_id: &str, event: SseEvent) {
+    let body = spool_body(&state.spool, &event.data, MAX_BODY)
+        .ok()
+        .flatten();
+    let mut frame = json!({
+        "type": "frame",
+        "id": uuid::Uuid::new_v4().to_string(),
+        "flowId": flow_id,
+        "direction": "response",
+        "opcode": 1,
+        "timestamp": now(),
+        "stream": "sse",
+        "event": event.event,
+        "lastEventId": event.id,
+    });
+    if let Some(body) = body {
+        frame["body"] = body;
+    }
+    publish(state, frame);
+}
+/// Relay an SSE response without buffering the stream, recording bounded events.
+#[allow(clippy::too_many_arguments)]
+async fn sse_proxy(
+    state: Arc<State>,
+    peer: SocketAddr,
+    pipeline: Arc<Pipeline>,
+    outgoing: HookRequest,
+    response: reqwest::Response,
+    status: u16,
+    response_headers: Vec<HookHeader>,
+    protocol: String,
+    started_at: i64,
+    started: Instant,
+    server: (String, u16),
+    mut trace: Vec<String>,
+) -> Response<ProxyBody> {
+    // Response rules see the head with an empty body: body rewrites cannot apply
+    // to an unbounded stream, but status/header rules still do.
+    let mut parts = HookResponse::from_parts(status, response_headers, &[]);
+    let (status, response_headers) =
+        match pipeline.apply_response(&outgoing, &mut parts, &mut trace) {
+            ResponseOutcome::Continue => (parts.status, parts.headers),
+            ResponseOutcome::Respond(synthetic) => {
+                publish(
+                    &state,
+                    flow_event(
+                        &state,
+                        started_at,
+                        started,
+                        &outgoing.url,
+                        &outgoing.method,
+                        &protocol,
+                        Some(synthetic.status),
+                        &outgoing.headers,
+                        &synthetic.headers,
+                        spool_body(&state.spool, &outgoing.body_bytes(), MAX_BODY)
+                            .ok()
+                            .flatten(),
+                        spool_body(&state.spool, &synthetic.body, MAX_BODY)
+                            .ok()
+                            .flatten(),
+                        None,
+                        peer,
+                        (&server.0, server.1),
+                        trace,
+                    ),
+                );
+                let mut builder = Response::builder().status(synthetic.status);
+                for header in &synthetic.headers {
+                    if is_response_hop(&header.key) {
+                        continue;
+                    }
+                    builder = builder.header(&header.key, &header.value);
+                }
+                return builder
+                    .body(full_body(synthetic.body))
+                    .unwrap_or_else(|_| text(502, "Rule response could not be relayed."));
+            }
+            ResponseOutcome::Drop => {
+                publish(
+                    &state,
+                    flow_event(
+                        &state,
+                        started_at,
+                        started,
+                        &outgoing.url,
+                        &outgoing.method,
+                        &protocol,
+                        Some(parts.status),
+                        &outgoing.headers,
+                        &parts.headers,
+                        spool_body(&state.spool, &outgoing.body_bytes(), MAX_BODY)
+                            .ok()
+                            .flatten(),
+                        None,
+                        Some("Response dropped by rule"),
+                        peer,
+                        (&server.0, server.1),
+                        trace,
+                    ),
+                );
+                return text(502, "Response dropped by capture rule.");
+            }
+        };
+    let mut event = flow_event(
+        &state,
+        started_at,
+        started,
+        &outgoing.url,
+        &outgoing.method,
+        &protocol,
+        Some(status),
+        &outgoing.headers,
+        &response_headers,
+        spool_body(&state.spool, &outgoing.body_bytes(), MAX_BODY)
+            .ok()
+            .flatten(),
+        None,
+        None,
+        peer,
+        (&server.0, server.1),
+        trace,
+    );
+    event["streaming"] = json!("sse");
+    let flow_id = event["id"].as_str().unwrap_or_default().to_string();
+    publish(&state, event);
+    let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(16);
+    let stream_state = state.clone();
+    tokio::spawn(async move {
+        let mut stream = response.bytes_stream();
+        let mut parser = SseCapture::default();
+        while let Some(chunk) = stream.next().await {
+            match chunk {
+                Ok(bytes) => {
+                    if tx.send(Ok(bytes.clone())).await.is_err() {
+                        break;
+                    }
+                    for event in parser.push(&bytes) {
+                        publish_sse(&stream_state, &flow_id, event);
+                    }
+                }
+                Err(error) => {
+                    let _ = tx.send(Err(io::Error::other(error))).await;
+                    break;
+                }
+            }
+        }
+        for event in parser.finish() {
+            publish_sse(&stream_state, &flow_id, event);
+        }
+    });
+    let body_stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item.map(Frame::data), rx))
+    });
+    let mut builder = Response::builder().status(status);
+    for header in &response_headers {
+        if is_response_hop(&header.key) || header.key.eq_ignore_ascii_case("content-length") {
+            continue;
+        }
+        builder = builder.header(&header.key, &header.value);
+    }
+    builder
+        .body(http_body_util::BodyExt::boxed(StreamBody::new(body_stream)))
+        .unwrap_or_else(|_| text(502, "Upstream event stream could not be relayed."))
 }
 #[allow(clippy::too_many_arguments)]
 fn flow_event(

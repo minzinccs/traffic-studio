@@ -21,8 +21,8 @@ base64 = "0.22"
 reqwest = { version = "0.12", default-features = false, features = ["native-tls", "http2", "multipart", "stream", "cookies"] }
 tokio = { version = "1", features = ["sync", "macros", "time", "fs", "net", "io-util", "rt"] }
 tokio-util = { version = "0.7", features = ["io"] }
-# Loopback MITM core v0: HTTP/1.1 server and body plumbing (MIT).
-hyper = { version = "1", features = ["server", "http1"] }
+# Loopback MITM core: HTTP/1.1 + HTTP/2 server and body plumbing (MIT).
+hyper = { version = "1", features = ["server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 bytes = "1"
@@ -53,6 +53,8 @@ quick-xml = "0.42"
 [dev-dependencies]
 # Test-only WAT → WASM assembly for hook adapter fixtures.
 wat = "1"
+# Test-only HTTP/2 client for cleartext/TLS preface coverage.
+h2 = "0.4"
 
 [target.'cfg(windows)'.dependencies]
 rfd = { version = "0.17", default-features = false }
