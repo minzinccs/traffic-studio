@@ -12,6 +12,9 @@ engine.
 - Milestone 5 adds two more hook adapters: sandboxed WASM (Rust / TinyGo guests,
   `wasmtime` with fuel and memory bounds) and a persistent Python worker over
   bounded JSON-RPC on stdio.
+- Milestone 8 adds HTTP/2 on the client leg (ALPN `h2` + cleartext prior
+  knowledge), streaming WebSocket/SSE capture, and a CA download endpoint on the
+  proxy listener.
 
 ## Module layout
 
@@ -24,7 +27,7 @@ src-tauri/src/mitm/
   bypass.rs   Host bypass matching (*, *.host, .host, exact)
   pipeline.rs Ordered rule stages, RuleStore snapshots, built-in rule effects
   hook.rs     Hook ABI (request/response in, Continue|Modify|Respond|Drop out), limits
-  tests.rs    Loopback tests (HTTP, CONNECT, interception, bypass, spooling, limits)
+  tests.rs    Loopback tests (HTTP/1.1, HTTP/2, CONNECT, interception, WebSocket, SSE, CA, spooling, limits)
 src-tauri/src/scripts/
   hook.rs          Bounded rquickjs evaluator for one hook exchange
   hook_runner.js   Sandbox bootstrap: serialise request, call onRequest/onResponse
@@ -50,13 +53,19 @@ Each accepted connection is classified from its request head before hyper sees i
 | --- | --- |
 | `GET http://host/path HTTP/1.1` | Forwarded with `reqwest` (`.no_proxy()`, redirects disabled, no decompression), response relayed verbatim, flow recorded |
 | `CONNECT host:port`, interception **off** | Upstream dial + `200 Connection Established`, bidirectional byte copy, **no** flow recorded (unreachable target → `502` before the `200`) |
-| `CONNECT host:port`, interception **on** | Buffered ClientHello → bypass/SNI decision → leaf mint → TLS handshake → HTTP/1.1 served on the decrypted socket, one flow per request |
+| `CONNECT host:port`, interception **on** | Buffered ClientHello → bypass/SNI decision → leaf mint → TLS handshake → HTTP/1.1 or HTTP/2 served on the decrypted socket according to ALPN, one flow per request |
 | `CONNECT` whose client does not speak TLS, is bypassed, or cannot be minted | Every byte already read is replayed upstream and the connection stays an opaque tunnel; **no** flow |
 | `CONNECT` where the handshake fails after the `200` | Sockets closed; **no** flow (nothing was decrypted) |
 | origin-form `GET /path` on the plaintext listener | `400` with an explicit explanation |
-| `PRI * HTTP/2.0` preface | `400` (HTTP/1.1 only) |
+| `PRI * HTTP/2.0` preface | Served as cleartext HTTP/2 (prior knowledge); the preface is replayed into hyper |
 | TLS ClientHello on the listener port instead of `CONNECT` | `400` explanation |
 | absolute-form `https://` on the plaintext listener | `400` (HTTPS belongs on `CONNECT`) |
+| `GET http://traffic.studio/ca.crt` (also `/ca.pem`, `/ca.der`, direct `Host: localhost`) | Serves the active root CA; `404` when interception is off; never recorded |
+| `Upgrade: websocket` over HTTP/1.1 | Upstream handshake, framed relay and per-message capture; HTTP/2 extended CONNECT is answered `501` |
+
+Decrypted HTTP/2 requests normally carry `:scheme`/`:authority` and therefore an
+absolute URI. The proxy accepts that form only when scheme is `https` and the
+authority still matches the `CONNECT` target; anything else gets an explicit `400`.
 
 With interception enabled the upstream is dialled lazily, once a request actually
 needs forwarding; the reachability check that produced the v0 `502` only runs in
@@ -77,19 +86,22 @@ Per capture session, `CaptureRuntime` loads the CA selected by `certificate_id`:
 Leaves are ECDSA P-256 with CN and SAN set to the requested host (`DNSName` for names,
 `IpAddress` for literals), `serverAuth` EKU, `digitalSignature` key usage,
 `not_before = now − 5m`, `not_after = min(now + 7d, CA expiry)`, chain `[leaf, CA]`,
-and ALPN `http/1.1`. Certificate material and signing keys stay in memory; nothing is
-written except the capture spool and the content store.
+and ALPN `["h2", "http/1.1"]` in that preference order. Certificate material and
+signing keys stay in memory; nothing is written except the capture spool and the
+content store.
 
 The cache is a `Mutex<HashMap<..>>` of `Arc<rustls::ServerConfig>` keyed by the
 normalised host with a 1-hour TTL and 256-entry true-LRU eviction. A hit returns the
 same `Arc`; a host that cannot be minted (empty/invalid name, CA limits) degrades to
 an opaque tunnel instead of an error page.
 
-Decrypted requests arrive in origin-form and are forwarded to
-`https://<connect-authority><path?query>` with the same spooling/flow code as the
-plain-HTTP path. The upstream leg uses the shared `reqwest` client (native-tls /
-SChannel on Windows); `MitmConfig::upstream_ca` adds one extra root for self-signed
-test origins and is **not** an "ignore certificate errors" switch.
+Decrypted requests arrive in origin-form (HTTP/1.1) or absolute-form (HTTP/2) and are
+forwarded to `https://<connect-authority><path?query>` with the same
+spooling/flow code as the plain-HTTP path. The upstream leg uses the shared
+`reqwest` client (native-tls / SChannel on Windows); `MitmConfig::upstream_ca` adds
+one extra root for self-signed test origins and is **not** an "ignore certificate
+errors" switch. WebSocket upstreams use `tokio-tungstenite`'s system trust store;
+`upstream_ca` does not apply to them yet.
 
 ### Bypass list
 
@@ -104,11 +116,28 @@ entries are ignored. Matching is case-insensitive on the normalised host (one tr
 | `.example.com` | `example.com`, `a.b.example.com` | `notexample.com` |
 | `example.com` | `example.com` | `a.example.com` |
 
+### CA download endpoint
+
+The active root CA is served straight from the proxy listener, before hyper and without
+creating a flow: `http://traffic.studio/ca.crt` (aliases `/ca.pem` and
+`/traffic-studio-ca.crt`) returns PEM, and `/ca.der` (alias `/traffic-studio-ca.der`)
+returns DER. Direct requests carrying `Host: localhost` or `Host: 127.0.0.1` work too, so
+a client already pointed at the proxy can fetch the certificate with a normal
+`GET /ca.crt`. When TLS interception is off there is no active CA and the endpoint
+answers `404` instead of inventing one.
+
 ### Interception limits
 
-- HTTP/2 is not supported in either direction of the client connection (ALPN is
-  `http/1.1` only, so an h2-only client fails its handshake).
-- HTTP upgrade/WebSocket is not implemented on the decrypted path.
+- HTTP/2 is terminated on the client leg and forwarded upstream through `reqwest`;
+  the recorded `protocol` reflects the client connection (`HTTP/2.0` or `HTTP/1.1`).
+- HTTP/2 **extended CONNECT** (WebSocket over h2) is not relayed; the client gets an
+  explicit `501` flow instead of a silent failure. Only HTTP/1.1 upgrades are tunnelled.
+- WebSocket messages are relayed whole and capped at 1 MiB per message/frame; the
+  proxy does not reassemble unbounded fragmented streams in memory.
+- `text/event-stream` responses are streamed through a bounded channel and parsed
+  incrementally. Captured events are capped at 1 MiB each and the first 10,000 events
+  per flow; response **body** rewrite rules are skipped for the stream, while
+  status/header rules still run. The client always receives the original bytes.
 - The ClientHello sniff is capped at 64 KiB and 10 s; a client that sends less and
   then stalls falls back to an opaque tunnel.
 - The cache TTL/capacity are fixed at the defaults; there is no settings surface yet.
@@ -261,11 +290,16 @@ this instead of implying all script adapters are equal.
 | Capability | Rust core |
 | --- | --- |
 | HTTP/1.1 forward proxying | yes |
+| HTTP/2 client leg (ALPN `h2` and cleartext prior knowledge) | yes — same pipeline, hooks and flow contract |
 | CONNECT tunnelling | yes (opaque, not recorded) |
 | HTTPS interception with the stored CA | yes, opt-in via `ssl_intercept` |
 | Per-host certificate cache | yes (1 h TTL, 256 hosts, LRU) |
 | Host bypass list | yes (`ssl_bypass`) |
 | Decrypted flows through the sidecar event contract | yes |
+| WebSocket upgrades over HTTP/1.1 (framed relay + message capture) | yes |
+| WebSocket over HTTP/2 extended CONNECT | **no** — explicit `501` flow |
+| `text/event-stream` streaming with bounded event capture | yes |
+| CA download endpoint (`/ca.crt`, `/ca.pem`, `/ca.der`) | yes — localhost/traffic.studio only, never recorded |
 | Ordered rule pipeline (`host-filter → hosts → block → rewrite → map → throttle → script`) | yes |
 | Rule actions: `host-filter`, `hosts`, `drop`, `mock`, `redirect`, `request/response-header`, `request/response-body`, `map-remote`, `gateway`, `mirror`, `delay` | yes |
 | Script rules with the built-in JS adapter (`rquickjs`, request and response hooks) | yes |
@@ -303,6 +337,26 @@ copying them into the content store. Raw body bytes never enter the event.
 
 The event queue is a bounded `sync_channel(128)`; overflow increments `droppedEvents`
 on later events instead of blocking the proxy or inventing data.
+
+### Streaming events
+
+WebSocket and server-sent-event traffic keeps the handshake flow and adds `frame`
+events that share the flow id:
+
+```json
+{"type":"frame","id":"<uuid v4>","flowId":"<flow uuid>","direction":"request",
+ "opcode":1,"timestamp":1699999999500,"stream":"websocket",
+ "body":{"sha256":"<64 hex>","size":5}}
+```
+
+- A WebSocket handshake produces one `flow` with `status: 101` and
+  `"tunnel":"websocket"`; every text/binary/ping/pong/close message becomes a frame
+  (`opcode` 1/2/9/10/8, `direction` `request` or `response`).
+- An SSE response produces one `flow` with `"streaming":"sse"` and a frame per parsed
+  event with `"stream":"sse"`, `opcode: 1`, `direction: "response"`, plus `event` and
+  `lastEventId`. Comment lines and `retry` fields are not recorded.
+- Frame payloads are spooled through the same `sha256` contract as flow bodies, so raw
+  bytes never enter the event.
 
 ### Process attribution
 
@@ -373,11 +427,12 @@ it with `error`.
 
 Honest status text while the Rust core runs:
 
-> Rust core: loopback HTTP forwarding with HTTPS interception through the selected CA.
-> Bypassed hosts and failed handshakes stay opaque tunnels and record no flow.
+> Rust core: loopback HTTP/1.1 and HTTP/2 forwarding with HTTPS interception through the
+> selected CA. WebSocket and SSE streams are relayed and captured. Bypassed hosts and
+> failed handshakes stay opaque tunnels and record no flow.
 
-(tunnel-only runs keep the older "Rust core v0: loopback HTTP forwarding only…"
-message.) When the applied rule set is non-empty the status appends
+(tunnel-only runs keep the older "Rust core v0: loopback HTTP/1.1 and HTTP/2
+forwarding only…" message.) When the applied rule set is non-empty the status appends
 `N rule(s) run in pipeline order (host-filter, hosts, block, rewrite, map, throttle, script).`
 
 ### Engine selection in the UI
@@ -385,9 +440,10 @@ message.) When the applied rule set is non-empty the status appends
 Capture setup exposes `engine` (`sidecar` default, `rust` experimental) and, for Rust
 interception, a `ssl_bypass` textarea (one pattern per line or comma-separated, at most 64
 patterns of 256 characters). Choosing Rust pins mode to `regular` and hides
-reverse/upstream targets; the dialog states that HTTP/2, WebSocket upgrades and breakpoints
-are rejected. The bypass list is only visible for Rust because the sidecar has no
-equivalent per-host list — it decides interception from the single checkbox.
+reverse/upstream targets; the dialog states that HTTP/1.1 + HTTP/2, WebSocket, SSE and the
+CA download endpoint are supported while breakpoints are rejected. The bypass list is only
+visible for Rust because the sidecar has no equivalent per-host list — it decides
+interception from the single checkbox.
 
 Rules themselves are still edited as raw JSON in the existing native rules view; the
 `host-filter`/`hosts`/`script` actions and the `adapter` field are not exposed as form
@@ -397,8 +453,9 @@ controls, so the Python "not sandboxed" warning lives in these docs rather than 
 
 1. **Rule editor support** for the pipeline actions and script adapters, including a
    prominent isolation note for Python rules and a module picker for WASM.
-2. **HTTP/2 and upgrades** on the decrypted path, and configurable cache TTL/size.
+2. **HTTP/2 extended CONNECT** upgrades and configurable certificate cache TTL/size.
 3. **Decoder form** for saved baseline keys instead of per-rule JSON cipher specs, plus
    app/host facets over the compact flow index.
 4. **CA trust guidance** in the engine selector (warn when the selected CA is not
-   trust-installed) and a live smoke test against a real browser.
+   trust-installed), a copyable `http://traffic.studio/ca.crt` link, and a live smoke
+   test against a real browser.

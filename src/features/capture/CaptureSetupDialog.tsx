@@ -105,7 +105,7 @@ export function CaptureSetupDialog({ onClose }: { onClose: () => void }) {
             <p className="capture-setup-hint">
               {engine === 'sidecar'
                 ? 'Default engine: regular, reverse and upstream modes, TLS interception, breakpoints and the full rule set.'
-                : 'Rust core v0: regular mode only. HTTP forwarding and HTTPS interception are supported; HTTP/2, WebSocket upgrades and breakpoints are rejected. Bypassed hosts and failed handshakes stay opaque tunnels and record no flow.'}
+                : 'Rust core v0: regular mode only. HTTP/1.1 and HTTP/2 forwarding, HTTPS interception, WebSocket upgrades and SSE streaming are supported; breakpoints are rejected. The active CA is downloadable from the listener at /ca.crt. Bypassed hosts and failed handshakes stay opaque tunnels and record no flow.'}
             </p>
           </section>
           <section aria-label="Listener">
@@ -135,7 +135,7 @@ export function CaptureSetupDialog({ onClose }: { onClose: () => void }) {
               </details>
             )}
             {engine === 'sidecar' && <p className="capture-setup-hint">TLS bypass host patterns apply only to the Rust engine; the sidecar decides interception from the checkbox above.</p>}
-            <details><summary>Additional upstream trust (optional)</summary><p>PEM for a private upstream CA. TLS verification remains enabled; this does not install anything into Windows.</p><textarea aria-label="Additional upstream CA PEM" disabled={busy || recording} value={upstreamCa} onChange={(e) => setUpstreamCa(e.target.value)} /></details>
+            <details><summary>Additional upstream trust (optional)</summary><p>PEM for a private upstream CA. TLS verification remains enabled; this does not install anything into Windows. It applies to HTTP forwarding only — WebSocket upstreams use the system trust store.</p><textarea aria-label="Additional upstream CA PEM" disabled={busy || recording} value={upstreamCa} onChange={(e) => setUpstreamCa(e.target.value)} /></details>
           </section>
           <p className="capture-setup-hint">HAR import and export live in File &gt; Sessions &amp; HAR. Packet capture lives in Toolbox.</p>
           {message && <p role="status" className="capture-setup-message">{message}</p>}
