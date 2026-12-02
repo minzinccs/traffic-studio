@@ -328,9 +328,15 @@ animation frame and React state changes only when the mounted row range changes,
 every pixel. Header height is measured instead of hard-coded so density/theme changes
 stay aligned, and keyboard navigation scrolls by exact row offsets.
 
-The native explorer still reads flows in 200-row pages (`entity_query`/`flow_search`
-clamp limits to 200), so native browsing beyond that needs a compact flow-index query;
-the windowing above already keeps the client-side table cheap when more rows arrive.
+The native explorer reads flows through `flow_index`, a compact metadata query (`id`,
+`startedAt`, `method`, `url`, `status`, `error`, `protocol`, `durationMs`, `sizeBytes`,
+`app`, `sessionId`, `type`). It returns one page plus the exact `total` and an opaque
+`(updatedAt,id)` cursor; search and session filters run in SQLite/FTS. Fields are projected
+with `json_extract`, so headers, trace and body references stay in the database until a row
+is opened (`entity_get` + `body_read`). The capture table shows 500-row pages and the
+browser explorer requests a 2000-row metadata page; neither scales with payload size.
+`entity_query`/`flow_search` keep their 200-row clamp for older callers. Cursor paging is
+also supported through `offset`/`cursor`, and the 10k-row test walks the full chain.
 
 ## Selecting the engine
 
@@ -374,20 +380,25 @@ Honest status text while the Rust core runs:
 message.) When the applied rule set is non-empty the status appends
 `N rule(s) run in pipeline order (host-filter, hosts, block, rewrite, map, throttle, script).`
 
-No React surface selects `engine: "rust"` yet: the option is exercised by the Rust
-tests, so the UI still presents the sidecar path as the only real capture engine.
+### Engine selection in the UI
+
+Capture setup exposes `engine` (`sidecar` default, `rust` experimental) and, for Rust
+interception, a `ssl_bypass` textarea (one pattern per line or comma-separated, at most 64
+patterns of 256 characters). Choosing Rust pins mode to `regular` and hides
+reverse/upstream targets; the dialog states that HTTP/2, WebSocket upgrades and breakpoints
+are rejected. The bypass list is only visible for Rust because the sidecar has no
+equivalent per-host list — it decides interception from the single checkbox.
+
 Rules themselves are still edited as raw JSON in the existing native rules view; the
 `host-filter`/`hosts`/`script` actions and the `adapter` field are not exposed as form
 controls, so the Python "not sandboxed" warning lives in these docs rather than the UI.
 
 ## Next slices
 
-1. **UI selection** for the Rust engine plus honest capability copy (engine toggle,
-   `ssl_intercept`, bypass list, applied rule summary), gated on the CA being
-   trust-installed.
-2. **Rule editor support** for the pipeline actions and script adapters, including a
+1. **Rule editor support** for the pipeline actions and script adapters, including a
    prominent isolation note for Python rules and a module picker for WASM.
-3. **HTTP/2 and upgrades** on the decrypted path, and configurable cache TTL/size.
-4. **Flow index at scale**: a compact `(id, startedAt, method, host, path, status)` query
-   plus cursor paging so the native explorer can browse 10k–100k flows without loading
-   payloads, and a Decoder form for saved baseline keys instead of per-rule JSON specs.
+2. **HTTP/2 and upgrades** on the decrypted path, and configurable cache TTL/size.
+3. **Decoder form** for saved baseline keys instead of per-rule JSON cipher specs, plus
+   app/host facets over the compact flow index.
+4. **CA trust guidance** in the engine selector (warn when the selected CA is not
+   trust-installed) and a live smoke test against a real browser.
