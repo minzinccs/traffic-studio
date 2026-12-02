@@ -1180,6 +1180,25 @@ async fn websocket_upgrade_relays_and_records_frames() {
         .iter()
         .any(|row| row.payload["body"]["sha256"] == digest));
     assert_eq!(std::fs::read(spool.join(&digest)).unwrap(), b"hello");
+
+    // The native frame viewer reads through this exact query.
+    let page = db
+        .flow_frames(crate::storage::frames::FlowFramesInput {
+            workspace_id: workspace.id.clone(),
+            flow_id: flow.id.clone(),
+            limit: 50,
+            offset: 0,
+        })
+        .unwrap();
+    assert_eq!(page.total, 2);
+    assert_eq!(page.frames.len(), 2);
+    assert!(page.frames.iter().all(|frame| frame.stream == "websocket"));
+    assert!(page.frames.iter().all(|frame| frame.body.is_some()));
+    assert!(page.frames.iter().any(|frame| frame.direction == "request"));
+    assert!(page
+        .frames
+        .iter()
+        .any(|frame| frame.direction == "response"));
 }
 
 #[tokio::test]
@@ -1309,6 +1328,24 @@ async fn sse_response_streams_and_records_bounded_events() {
         .any(|row| row.payload["stream"] == "sse" && row.payload["event"] == "update"));
     let one = format!("{:x}", Sha256::digest(b"one"));
     assert_eq!(std::fs::read(spool.join(&one)).unwrap(), b"one");
+
+    // The native frame viewer reads through this exact query.
+    let page = db
+        .flow_frames(crate::storage::frames::FlowFramesInput {
+            workspace_id: workspace.id.clone(),
+            flow_id: flow.id.clone(),
+            limit: 50,
+            offset: 0,
+        })
+        .unwrap();
+    assert_eq!(page.total, 2);
+    assert_eq!(
+        page.frames
+            .iter()
+            .map(|frame| frame.event.as_deref().unwrap_or(""))
+            .collect::<Vec<_>>(),
+        ["hello", "update"]
+    );
 }
 
 #[test]

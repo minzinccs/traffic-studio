@@ -92,6 +92,7 @@ fn main() {
             commands::analytics_query,
             commands::flow_search,
             commands::flow_index,
+            commands::flow_frames,
             commands::breakpoint_decide,
             commands::entity_batch,
             commands::rules_apply,

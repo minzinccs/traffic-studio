@@ -1,0 +1,98 @@
+.stream-frames {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-width: 0;
+}
+
+.stream-frames-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    color: var(--muted);
+    font-size: 11px;
+}
+
+.stream-frames-toolbar span {
+    overflow-wrap: anywhere;
+}
+
+.stream-frame-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    max-height: 420px;
+    overflow: auto;
+}
+
+.stream-frame {
+    border: 1px solid var(--border-soft);
+    border-left: 2px solid var(--border-soft);
+    border-radius: 4px;
+    background: var(--surface-2);
+    padding: 6px 8px;
+    min-width: 0;
+}
+
+.stream-frame[data-direction='request'] {
+    border-left-color: var(--amber);
+}
+
+.stream-frame-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 6px 10px;
+    font-size: 10px;
+    color: var(--muted);
+    letter-spacing: 0.02em;
+}
+
+.stream-frame-direction {
+    font-weight: 700;
+    color: var(--text);
+}
+
+.stream-frame-direction.request {
+    color: var(--amber);
+}
+
+.stream-frame-kind {
+    font-weight: 700;
+    color: var(--text);
+}
+
+.stream-frame-time,
+.stream-frame-meta {
+    font-variant-numeric: tabular-nums;
+}
+
+.stream-frame-body {
+    margin: 6px 0 0;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    max-height: 220px;
+    overflow: auto;
+    font-size: 11px;
+    color: var(--text);
+}
+
+.stream-frames-more {
+    font-size: 11px;
+    color: var(--muted);
+}
+
+.app-shell[data-theme=light] .stream-frame {
+    background: #FAFAFA;
+    color: #222;
+}
+
+.app-shell[data-theme=light] .stream-frame-direction,
+.app-shell[data-theme=light] .stream-frame-kind,
+.app-shell[data-theme=light] .stream-frame-body {
+    color: #222;
+}

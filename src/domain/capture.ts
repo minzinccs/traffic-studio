@@ -17,3 +17,16 @@ export type FlowIndexRow={
   updatedAt:number;
 };
 export type FlowIndexPage={rows:FlowIndexRow[];total:number;nextCursor:string|null};
+/** One captured WebSocket message or server-sent event (`type:"frame"`). */
+export type FrameRow={
+  id:string;
+  flowId:string;
+  stream:'websocket'|'sse'|string;
+  direction:'request'|'response'|string;
+  opcode:number;
+  timestamp:number|null;
+  event:string|null;
+  lastEventId:string|null;
+  body:import('./workspace').BodyReference|null;
+};
+export type FlowFramesPage={frames:FrameRow[];total:number};

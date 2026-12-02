@@ -574,6 +574,21 @@ pub fn flow_index(
     })
 }
 #[tauri::command(async)]
+pub fn flow_frames(
+    db: State<'_, Database>,
+    workspace_id: String,
+    flow_id: String,
+    limit: u32,
+    offset: Option<u32>,
+) -> ApiResult<crate::storage::frames::FlowFramesPage> {
+    db.flow_frames(crate::storage::frames::FlowFramesInput {
+        workspace_id,
+        flow_id,
+        limit,
+        offset: offset.unwrap_or(0),
+    })
+}
+#[tauri::command(async)]
 pub fn active_rules(
     db: State<'_, Database>,
     workspace_id: String,

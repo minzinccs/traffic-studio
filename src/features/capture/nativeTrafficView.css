@@ -114,6 +114,40 @@
     color: var(--text);
 }
 
+.native-inspector-head {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin-bottom: 8px;
+}
+
+.native-inspector-tabs {
+    display: flex;
+    gap: 4px;
+    margin-bottom: 10px;
+    border-bottom: 1px solid var(--border-soft);
+    padding-bottom: 4px;
+}
+
+.native-inspector-tabs button {
+    background: none;
+    border: 1px solid transparent;
+    border-radius: 4px;
+    color: var(--muted);
+    cursor: pointer;
+    font-size: 11px;
+    padding: 3px 8px;
+}
+
+.native-inspector-tabs button:hover {
+    color: var(--text);
+}
+
+.native-inspector-tabs button.active {
+    border-color: var(--amber);
+    color: var(--text);
+}
+
 @media (max-width: 1250px) {
     .native-traffic-split {
         grid-template-columns: minmax(0, 1fr);

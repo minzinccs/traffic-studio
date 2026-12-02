@@ -7,6 +7,7 @@ import { getFlowDetail } from '../../bridge/mockBridge';
 import './inspectorResize.css';
 import { FlowAnnotations } from './FlowAnnotations';
 import { MessagePane } from './MessagePane';
+import { StreamFrames } from './StreamFrames';
 
 type Tab = 'summary' | 'headers' | 'body' | 'raw' | 'timeline' | 'cookies' | 'tls' | 'frames' | 'events' | 'trace';
 // Five primary tabs stay visible; the specialist panels are opt-in through Customize tabs.
@@ -42,7 +43,7 @@ function readHiddenTabs(): Tab[] {
   } catch { return defaultHiddenTabs; }
 }
 
-export function TrafficInspector({ flow, onClose, flash, detailOverride, onExport, source = 'Sample traffic', onProtocols, onCertificate }: {
+export function TrafficInspector({ flow, onClose, flash, detailOverride, onExport, source = 'Sample traffic', onProtocols, onCertificate, native }: {
   flow: Flow | undefined;
   onClose: () => void;
   flash: (m: string) => void;
@@ -51,6 +52,8 @@ export function TrafficInspector({ flow, onClose, flash, detailOverride, onExpor
   source?: string;
   onProtocols?: () => void;
   onCertificate?: () => void;
+  /** Set for a captured native flow; frames then come from SQLite instead of the preview fixture. */
+  native?: { workspaceId: string; flowId: string };
 }) {
   const [paneMode, setPaneMode] = useState<'normal' | 'collapsed' | 'maximized'>('normal');
   const [menu, setMenu] = useState(false);
@@ -99,7 +102,7 @@ export function TrafficInspector({ flow, onClose, flash, detailOverride, onExpor
       </div>
       <div className="inspector-tabs">
         {tabOrder.filter(id => !hiddenTabs.includes(id)).map(id => tabs.find(t => t.id === id)!).map((t) => <button key={t.id} className={tab === t.id ? 'active' : ''} onClick={() => setTab(t.id)}>{t.label}</button>)}
-        <span className="inspector-flag">{detailOverride ? 'LOCAL PREVIEW' : 'SAMPLE'}</span>
+        <span className="inspector-flag">{native ? 'NATIVE' : detailOverride ? 'LOCAL PREVIEW' : 'SAMPLE'}</span>
       </div>
       {customize && <section className="inspector-tab-customizer" aria-label="Customize inspector tabs">
         <strong><UiText text={"Inspector tabs"} /></strong>
@@ -201,10 +204,18 @@ export function TrafficInspector({ flow, onClose, flash, detailOverride, onExpor
           <p className="no-results">TLS version, cipher, certificate chain and fingerprint are unavailable in this fixture. No certificate or trust status is inferred.</p>
           <Button onClick={onCertificate}>Certificate configuration preview</Button>
         </>}
-        {(tab === 'frames' || tab === 'events') && <>
+        {(tab === 'frames' || tab === 'events') && (native ? <>
+          <div className="detail-label">{tab === 'frames' ? 'WEBSOCKET FRAMES · CAPTURED' : 'SSE EVENTS · CAPTURED'}</div>
+          <StreamFrames
+            key={`${native.workspaceId}:${native.flowId}:${tab}`}
+            workspaceId={native.workspaceId}
+            flowId={native.flowId}
+            stream={tab === 'frames' ? 'websocket' : 'sse'}
+          />
+        </> : <>
           <p className="no-results">No {tab === 'frames' ? 'WebSocket frames' : 'SSE events'} recorded for this preview flow.</p>
           <Button onClick={onProtocols}>Open WebSocket / SSE mock</Button>
-        </>}
+        </>)}
         {tab === 'trace' && <>
           <div className="detail-label">INTERCEPTOR TRACE / CONSOLE / TRAILERS</div>
           <p className="no-results">No execution trace, script logs, early hints or trailers in this fixture. Rule scripts are drafts and are never executed.</p>

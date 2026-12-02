@@ -6,6 +6,7 @@ import { SearchField } from '../../shell/SearchField';
 import { SelectField } from '../../shell/SelectField';
 import { Button } from '../../shell/Button';
 import { stageDecoderInput } from '../tools/decoderInbox';
+import { StreamFrames } from './StreamFrames';
 import './nativeTrafficView.css';
 
 type Props = {
@@ -36,6 +37,7 @@ export function NativeTrafficView({ direction = 'horizontal', onConfigure, onNew
   const [selectedRow, setSelectedRow] = useState<FlowIndexRow | null>(null);
   const [selected, setSelected] = useState<StoredEntity | null>(null);
   const [body, setBody] = useState('');
+  const [inspectorTab, setInspectorTab] = useState<'detail' | 'frames' | 'events'>('detail');
   const generation = useRef(0);
   const bodyGeneration = useRef(0);
 
@@ -88,6 +90,7 @@ export function NativeTrafficView({ direction = 'horizontal', onConfigure, onNew
     setSelectedRow(null);
     setSelected(null);
     setBody('');
+    setInspectorTab('detail');
   }, [workspaceId]);
 
   useEffect(() => {
@@ -123,6 +126,7 @@ export function NativeTrafficView({ direction = 'horizontal', onConfigure, onNew
     setSelectedRow(row);
     setSelected(null);
     setBody('');
+    setInspectorTab('detail');
     const ticket = ++bodyGeneration.current;
     setBodyLoading(true);
     try {
@@ -202,12 +206,30 @@ export function NativeTrafficView({ direction = 'horizontal', onConfigure, onNew
           </div>
           {selectedRow && (
             <aside className="native-traffic-inspector">
-              <Button size="sm" onClick={() => { setSelectedRow(null); setSelected(null); setBodyLoading(false); bodyGeneration.current++; }}>Close inspector</Button>
+              <div className="native-inspector-head">
+                <Button size="sm" onClick={() => { setSelectedRow(null); setSelected(null); setBodyLoading(false); bodyGeneration.current++; }}>Close inspector</Button>
+                <Button size="sm" disabled={bodyLoading} onClick={() => void inspect(selectedRow)}>Refresh</Button>
+              </div>
               <h3>{selectedRow.method} {selectedRow.url}</h3>
-              {selected ? <pre>{JSON.stringify({ ...selected.payload, responseBody: undefined }, null, 2)}</pre> : <p>{bodyLoading ? 'Loading flow detail…' : 'Detail unavailable.'}</p>}
-              <h4>Body preview</h4>
-              <pre aria-busy={bodyLoading}>{bodyLoading ? 'Loading body preview…' : body || 'No response body'}</pre>
-              {body && selected && <Button disabled={bodyLoading} onClick={() => stageDecoderInput({ data: body.split('\n[Preview truncated;')[0], sourceUrl: String(selected.payload.url ?? selectedRow.url ?? '') })}>Send body preview to Decoder</Button>}
+              <div className="native-inspector-tabs" role="tablist" aria-label="Native flow inspector">
+                {(['detail', 'frames', 'events'] as const).map((id) => (
+                  <button key={id} type="button" role="tab" aria-selected={inspectorTab === id} className={inspectorTab === id ? 'active' : ''} onClick={() => setInspectorTab(id)}>
+                    {id === 'detail' ? 'Detail' : id === 'frames' ? 'Frames' : 'SSE'}
+                  </button>
+                ))}
+              </div>
+              {inspectorTab === 'detail' && <>
+                {selected ? <pre>{JSON.stringify({ ...selected.payload, responseBody: undefined }, null, 2)}</pre> : <p>{bodyLoading ? 'Loading flow detail…' : 'Detail unavailable.'}</p>}
+                <h4>Body preview</h4>
+                <pre aria-busy={bodyLoading}>{bodyLoading ? 'Loading body preview…' : body || 'No response body'}</pre>
+                {body && selected && <Button disabled={bodyLoading} onClick={() => stageDecoderInput({ data: body.split('\n[Preview truncated;')[0], sourceUrl: String(selected.payload.url ?? selectedRow.url ?? '') })}>Send body preview to Decoder</Button>}
+              </>}
+              {inspectorTab === 'frames' && (
+                <StreamFrames workspaceId={workspaceId} flowId={selectedRow.id} stream="websocket" active />
+              )}
+              {inspectorTab === 'events' && (
+                <StreamFrames workspaceId={workspaceId} flowId={selectedRow.id} stream="sse" active />
+              )}
             </aside>
           )}
         </div>

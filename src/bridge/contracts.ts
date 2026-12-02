@@ -50,6 +50,7 @@ export type CommandMap = {
   analytics_query:{args:{input:{workspaceId:string;sessionId:string|null;since:number;until:number;host:string|null}};result:{requests:number;errors:number;payloadBytes:number;measuredDurations:number;averageMs:number|null;p95Ms:number|null;hosts:Record<string,number>;statuses:Record<string,number>;protocols:Record<string,number>;endpoints:Record<string,number>}};
   flow_search:{args:{workspaceId:string;query:string;sessionId?:string|null;limit:number};result:StoredEntity[]};
   flow_index:{args:{workspaceId:string;query?:string|null;sessionId?:string|null;limit:number;offset?:number;cursor?:string|null};result:import('../domain/capture').FlowIndexPage};
+  flow_frames:{args:{workspaceId:string;flowId:string;limit:number;offset?:number};result:import('../domain/capture').FlowFramesPage};
   breakpoint_decide:{args:{workspaceId:string;flowId:string;decision:'resume'|'drop';url:string|null;body:string|null;status:number|null};result:void};
   entity_batch:{args:{input:{workspaceId:string;documents:SaveEntityInput[]}};result:StoredEntity[]};
   rules_apply:{args:{workspaceId:string;id:string;expectedRevision:number};result:void};

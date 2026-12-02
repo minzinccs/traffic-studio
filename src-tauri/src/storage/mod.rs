@@ -17,6 +17,7 @@ pub mod decode;
 pub mod environments;
 pub mod export;
 pub mod flow_index;
+pub mod frames;
 pub mod har;
 pub mod import;
 pub mod retention;
@@ -38,7 +39,7 @@ impl Database {
         connection.pragma_update(None, "synchronous", "FULL")?;
         let version: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
         // Database migration version is separate from the versioned domain DTOs.
-        if version > 8 {
+        if version > 9 {
             return Err(ApiError::new(
                 "unsupported",
                 "Database belongs to a newer app. Open it with that version.",
@@ -82,6 +83,11 @@ impl Database {
         if version < 8 {
             let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute_batch(include_str!("flow_search.sql"))?;
+            tx.commit()?;
+        }
+        if version < 9 {
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute_batch(include_str!("frames.sql"))?;
             tx.commit()?;
         }
         let pending = {
