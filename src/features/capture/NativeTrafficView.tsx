@@ -84,6 +84,10 @@ export function NativeTrafficView({ direction = 'horizontal', onConfigure, onNew
     setSession('');
     setCursor(null);
     setCursorStack([]);
+    bodyGeneration.current++;
+    setSelectedRow(null);
+    setSelected(null);
+    setBody('');
   }, [workspaceId]);
 
   useEffect(() => {

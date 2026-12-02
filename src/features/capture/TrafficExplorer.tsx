@@ -36,7 +36,7 @@ export function TrafficExplorer({ flows, trackedIds, favoriteIds, selectedFlow, 
     {onRemove && <input type="checkbox" checked onChange={onRemove} aria-label={`Remove bookmark ${flow.method} ${flow.path}`} />}
     <button className="explorer-trace-main" onClick={() => selectFlow(flow.id)} title={showNative ? `Native flow ${flow.method} ${flow.host}${flow.path} · open Traffic capture for body and timing` : `${flow.method} ${flow.host}${flow.path}`}><span>{flow.method}</span>{flow.path}</button>
   </div>;
-  const matchesSearch = (flow: Flow) => `${flow.id} ${flow.method} ${flow.host} ${flow.path} ${flow.app ?? ''} ${flow.device ?? ''}`.toLowerCase().includes(trafficSearch.toLowerCase());
+  const matchesSearch = (flow: Flow) => `${flow.id} ${flow.method} ${flow.host} ${flow.path} ${flow.status} ${flow.type} ${flow.app ?? ''} ${flow.device ?? ''}`.toLowerCase().includes(trafficSearch.toLowerCase());
   const categoryNode = (category: string, value: string, filter: string, matching: Flow[]) => {
     const key = `${category}:${value}`;
     const open = trafficNodes.includes(key) || Boolean(trafficSearch);
